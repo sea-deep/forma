@@ -28,20 +28,21 @@ flange = body | add(collar)
 
 #[test]
 fn deterministic_glb_and_usda_output() {
-    let cfg = UeExportConfig::for_profile("flange", ExportProfile::Classic);
+    let mut cfg = UeExportConfig::for_profile("flange", ExportProfile::Classic);
+    cfg.socket_tags = vec!["top".into(), "bottom".into()];
 
     let mut s1 = Scene::new();
     s1.strict_manifold = true;
     eval_script(&mut s1, Dialect::Pipe, FLANGE_SCRIPT).unwrap();
     let a1 = compile_scene(&s1, &cfg).unwrap();
-    let glb1 = emit_glb_bytes(&a1, 0, true).unwrap();
+    let glb1 = emit_glb_bytes(&a1, 0, true, true).unwrap();
     let usd1 = emit_usda_string(&a1).unwrap();
 
     let mut s2 = Scene::new();
     s2.strict_manifold = true;
     eval_script(&mut s2, Dialect::Pipe, FLANGE_SCRIPT).unwrap();
     let a2 = compile_scene(&s2, &cfg).unwrap();
-    let glb2 = emit_glb_bytes(&a2, 0, true).unwrap();
+    let glb2 = emit_glb_bytes(&a2, 0, true, true).unwrap();
     let usd2 = emit_usda_string(&a2).unwrap();
 
     assert_eq!(glb1, glb2, "GLB output must be byte-identical");
@@ -52,6 +53,7 @@ fn deterministic_glb_and_usda_output() {
 fn glb_and_usda_pass_preflight_verify() {
     let mut cfg = UeExportConfig::for_profile("crate_part", ExportProfile::Classic);
     cfg.pivot = PivotMode::BottomCenter;
+    cfg.socket_tags = vec!["top".into()];
 
     let mut scene = Scene::new();
     scene.strict_manifold = true;
@@ -64,9 +66,11 @@ fn glb_and_usda_pass_preflight_verify() {
         "expected multiple LODs in Classic profile"
     );
     assert!(!asset.colliders.is_empty());
+    assert_eq!(asset.sockets.len(), 1);
+    assert_eq!(asset.sockets[0].name, "SOCKET_SM_crate_part_top");
 
     for lod in &asset.lods {
-        let glb = emit_glb_bytes(&asset, lod.level, true).unwrap();
+        let glb = emit_glb_bytes(&asset, lod.level, true, true).unwrap();
         let rep = verify_glb_bytes(&glb);
         assert!(
             rep.ok,
@@ -81,6 +85,7 @@ fn glb_and_usda_pass_preflight_verify() {
     assert!(usda.contains("variantSet \"LOD\""));
     assert!(usda.contains("PhysicsCollisionAPI"));
     assert!(usda.contains("primvars:st1"));
+    assert!(usda.contains("SOCKET_SM_crate_part_top"));
 }
 
 #[test]
@@ -100,7 +105,7 @@ fn box_fast_path_emits_ubx_collider() {
     assert_eq!(asset.colliders[0].name, "UBX_SM_CubeCrate_00");
     assert_eq!(asset.colliders[0].positions.len(), 8);
 
-    let glb = emit_glb_bytes(&asset, 0, true).unwrap();
+    let glb = emit_glb_bytes(&asset, 0, true, true).unwrap();
     let rep = verify_glb_bytes(&glb);
     assert!(rep.ok, "UBX GLB failed verify: {:?}", rep.diagnostics);
 
@@ -146,6 +151,37 @@ fn scene_merge_flag_controls_multi_part_export() {
 }
 
 #[test]
+fn socket_top_transform_is_valid_and_centered() {
+    let script = r#"
+    units("m")
+    pedestal = box(2.0, 2.0, 1.5, z0=0.0)
+    "#;
+    let mut cfg = UeExportConfig::for_profile("Pedestal", ExportProfile::Nanite);
+    cfg.pivot = PivotMode::BottomCenter;
+    cfg.socket_tags = vec!["top".into()];
+
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    eval_script(&mut scene, Dialect::Pipe, script).unwrap();
+    let asset = compile_scene(&scene, &cfg).unwrap();
+    assert_eq!(asset.sockets.len(), 1);
+    let sock = &asset.sockets[0];
+    assert_eq!(sock.name, "SOCKET_SM_Pedestal_top");
+    assert!(sock.translation[0].abs() < 1e-4);
+    assert!(sock.translation[2].abs() < 1e-4);
+    assert!(
+        (sock.translation[1] - 1.5).abs() < 1e-4,
+        "expected Y-up top=1.5m, got {:?}",
+        sock.translation
+    );
+    let qlen: f32 = sock.rotation_xyzw.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!(
+        (qlen - 1.0).abs() < 1e-4,
+        "socket quaternion must be normalized: {qlen}"
+    );
+}
+
+#[test]
 fn degenerate_uv_triangle_uses_orthonormal_fallback_tangent() {
     let corners = [
         TriCornerInput {
@@ -177,6 +213,37 @@ fn degenerate_uv_triangle_uses_orthonormal_fallback_tangent() {
 }
 
 #[test]
+fn vertex_masks_opt_in_and_box_uv_density() {
+    let script = r#"
+    units("m")
+    wall = box(2.0, 0.4, 2.0, z0=0.0)
+    "#;
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    eval_script(&mut scene, Dialect::Pipe, script).unwrap();
+
+    let default_cfg = UeExportConfig::for_profile("Wall", ExportProfile::Nanite);
+    assert!(!default_cfg.vertex_masks);
+    let default_asset = compile_scene(&scene, &default_cfg).unwrap();
+    assert!(default_asset.lods[0].primitives[0].colors.is_none());
+
+    let mut box_cfg = UeExportConfig::for_profile("Wall", ExportProfile::Nanite);
+    box_cfg.vertex_masks = true;
+    box_cfg.uv_mode = UvMode::BoxProj;
+    box_cfg.uv_units_per_meter = 1.0;
+    let box_asset = compile_scene(&scene, &box_cfg).unwrap();
+    assert!(box_asset.lods[0].primitives[0].colors.is_some());
+    let uvs = &box_asset.lods[0].primitives[0].uv0;
+    let max_u = uvs.iter().map(|uv| uv[0]).fold(f32::NEG_INFINITY, f32::max);
+    let min_u = uvs.iter().map(|uv| uv[0]).fold(f32::INFINITY, f32::min);
+    assert!(
+        (max_u - min_u - 2.0).abs() < 1e-4,
+        "expected 2.0 UV span for 2m wall at 1 UV/m, got {}",
+        max_u - min_u
+    );
+}
+
+#[test]
 fn rotated_box_uses_tight_obb_and_thin_plate_is_padded() {
     let angled_script = r#"
     units("m")
@@ -205,7 +272,7 @@ fn rotated_box_uses_tight_obb_and_thin_plate_is_padded() {
     eval_script(&mut s2, Dialect::Pipe, thin_script).unwrap();
     let cfg2 = UeExportConfig::for_profile("ThinFin", ExportProfile::Nanite);
     let asset2 = compile_scene(&s2, &cfg2).unwrap();
-    let glb = emit_glb_bytes(&asset2, 0, true).unwrap();
+    let glb = emit_glb_bytes(&asset2, 0, true, true).unwrap();
     let rep = verify_glb_bytes(&glb);
     assert!(
         rep.ok,
@@ -216,6 +283,120 @@ fn rotated_box_uses_tight_obb_and_thin_plate_is_padded() {
         !rep.diagnostics.iter().any(|d| d.code == "COLLIDER_SLIVER"),
         "expected >=1cm padding on thin collider: {:?}",
         rep.diagnostics
+    );
+}
+
+#[test]
+fn bsp_decompose_splits_concave_l_bracket_into_convex_hulls() {
+    let script = r#"
+    units("m")
+    l_bracket = box(2.0, 2.0, 2.0, z0=0.0)
+      | cut(box(1.5, 2.5, 1.5, at=(0.5, 0.0, 1.0)))
+    "#;
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    eval_script(&mut scene, Dialect::Pipe, script).unwrap();
+
+    let mut cfg = UeExportConfig::for_profile("Bracket", ExportProfile::Nanite);
+    let single = compile_scene(&scene, &cfg).unwrap();
+    assert_eq!(single.colliders.len(), 1);
+
+    cfg.collision.decompose = true;
+    cfg.collision.max_hulls = 8;
+    let decomposed = compile_scene(&scene, &cfg).unwrap();
+    assert!(
+        decomposed.colliders.len() >= 2,
+        "expected BSP split into >=2 convex hulls, got {}",
+        decomposed.colliders.len()
+    );
+
+    let glb = emit_glb_bytes(&decomposed, 0, true, true).unwrap();
+    let rep = verify_glb_bytes(&glb);
+    assert!(
+        rep.ok,
+        "BSP decomposed GLB failed verify: {:?}",
+        rep.diagnostics
+    );
+}
+
+#[test]
+fn hollow_ring_and_arch_bsp_decompose_preserve_convexity_and_voids() {
+    let u_channel = r#"
+    units("m")
+    ch = box(2.0, 1.0, 1.5, z0=0.0)
+      | cut(box(1.0, 1.5, 1.2, at=(0.0, 0.0, 1.0)))
+    "#;
+    let mut s1 = Scene::new();
+    s1.strict_manifold = true;
+    eval_script(&mut s1, Dialect::Pipe, u_channel).unwrap();
+    let mut cfg = UeExportConfig::for_profile("UChannel", ExportProfile::Nanite);
+    cfg.collision.decompose = true;
+    cfg.collision.max_hulls = 8;
+    let a1 = compile_scene(&s1, &cfg).unwrap();
+    assert!(
+        a1.colliders.len() >= 2,
+        "expected U-channel split into >=2 hulls, got {}",
+        a1.colliders.len()
+    );
+    let rep1 = verify_glb_bytes(&emit_glb_bytes(&a1, 0, true, true).unwrap());
+    assert!(
+        rep1.ok,
+        "U-channel GLB failed verify: {:?}",
+        rep1.diagnostics
+    );
+
+    // Ensure no collider spans across the upper interior air gap (x in [-0.45, 0.45], y_yup > 0.45)
+    for col in &a1.colliders {
+        let min_x = col
+            .positions
+            .iter()
+            .map(|p| p[0])
+            .fold(f32::INFINITY, f32::min);
+        let max_x = col
+            .positions
+            .iter()
+            .map(|p| p[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = col
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        if max_y > 0.55 {
+            assert!(
+                !(min_x < -0.55 && max_x > 0.55),
+                "collider {} spans across upper U-channel gap: x=[{min_x}, {max_x}]",
+                col.name
+            );
+        }
+    }
+
+    let pipe = r#"
+    units("m")
+    pipe = cyl(1.0, 2.0, z0=0.0, segs=24)
+      | cut(cyl(0.6, 2.5, z0=-0.2, segs=24))
+    "#;
+    let mut s2 = Scene::new();
+    s2.strict_manifold = true;
+    eval_script(&mut s2, Dialect::Pipe, pipe).unwrap();
+    let a2 = compile_scene(
+        &s2,
+        &UeExportConfig {
+            asset_name: "Pipe".into(),
+            ..cfg
+        },
+    )
+    .unwrap();
+    assert!(
+        a2.colliders.len() >= 2,
+        "expected hollow pipe split into >=2 hulls, got {}",
+        a2.colliders.len()
+    );
+    let rep2 = verify_glb_bytes(&emit_glb_bytes(&a2, 0, true, true).unwrap());
+    assert!(
+        rep2.ok,
+        "hollow pipe GLB failed verify: {:?}",
+        rep2.diagnostics
     );
 }
 
@@ -237,7 +418,7 @@ fn max_hull_verts_caps_high_poly_cylinder() {
         "expected <= 16 hull verts, got {}",
         asset.colliders[0].positions.len()
     );
-    let rep = verify_glb_bytes(&emit_glb_bytes(&asset, 0, true).unwrap());
+    let rep = verify_glb_bytes(&emit_glb_bytes(&asset, 0, true, true).unwrap());
     assert!(rep.ok, "capped hull failed verify: {:?}", rep.diagnostics);
 }
 
@@ -314,11 +495,12 @@ fn uv1_checker_catches_coincident_triangles_and_allows_shared_edges() {
                 tangents: None,
                 uv0: vec![[0.0, 0.0]; 6],
                 uv1: Some(uv1_tris),
+                colors: None,
                 indices: vec![0, 1, 2, 3, 4, 5],
             }],
         }],
         colliders: Vec::new(),
-
+        sockets: Vec::new(),
         diagnostics: Vec::new(),
     };
 
@@ -331,7 +513,7 @@ fn uv1_checker_catches_coincident_triangles_and_allows_shared_edges() {
         [0.9, 0.9],
         [0.1, 0.9],
     ]);
-    let rep_clean = verify_glb_bytes(&emit_glb_bytes(&clean, 0, false).unwrap());
+    let rep_clean = verify_glb_bytes(&emit_glb_bytes(&clean, 0, false, false).unwrap());
     assert!(
         !rep_clean
             .diagnostics
@@ -350,7 +532,7 @@ fn uv1_checker_catches_coincident_triangles_and_allows_shared_edges() {
         [0.8, 0.1],
         [0.1, 0.8],
     ]);
-    let rep_ov = verify_glb_bytes(&emit_glb_bytes(&overlap, 0, false).unwrap());
+    let rep_ov = verify_glb_bytes(&emit_glb_bytes(&overlap, 0, false, false).unwrap());
     assert!(
         rep_ov.diagnostics.iter().any(|d| d.code == "UV1_OVERLAP"),
         "coincident UV1 overlap missed: {:?}",
@@ -378,6 +560,73 @@ fn empty_and_nan_meshes_return_err_without_panicking() {
     let c = degen.add_vert(Vec3::new(0.0, 0.0, 0.0));
     degen.add_face([a, b, c].as_slice(), 0, None);
     assert!(compile_mesh(&degen, Unit::Meter, &cfg).is_err());
+}
+
+fn rotate_vec_quat_xyzw(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = [q[0] as f64, q[1] as f64, q[2] as f64, q[3] as f64];
+    let [vx, vy, vz] = [v[0] as f64, v[1] as f64, v[2] as f64];
+    // q * v * q^-1
+    let tx = 2.0 * (qy * vz - qz * vy);
+    let ty = 2.0 * (qz * vx - qx * vz);
+    let tz = 2.0 * (qx * vy - qy * vx);
+    [
+        (vx + qw * tx + (qy * tz - qz * ty)) as f32,
+        (vy + qw * ty + (qz * tx - qx * tz)) as f32,
+        (vz + qw * tz + (qx * ty - qy * tx)) as f32,
+    ]
+}
+
+#[test]
+fn socket_top_axes_match_world_up_in_both_glb_and_usda() {
+    let script = r#"
+    units("m")
+    pedestal = box(2.0, 2.0, 1.5, z0=0.0)
+    "#;
+    let mut cfg = UeExportConfig::for_profile("Pedestal", ExportProfile::Nanite);
+    cfg.pivot = PivotMode::BottomCenter;
+    cfg.socket_tags = vec!["top".into()];
+
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    eval_script(&mut scene, Dialect::Pipe, script).unwrap();
+    let asset = compile_scene(&scene, &cfg).unwrap();
+    let sock = &asset.sockets[0];
+
+    // In glTF Y-up RH, local +Z must point to world +Y (0, 1, 0)
+    let glb_up = rotate_vec_quat_xyzw(sock.rotation_xyzw, [0.0, 0.0, 1.0]);
+    assert!(
+        glb_up[0].abs() < 1e-4 && (glb_up[1] - 1.0).abs() < 1e-4 && glb_up[2].abs() < 1e-4,
+        "GLB socket +Z should point +Y up, got {glb_up:?}"
+    );
+
+    // In USDA Z-up RH (cm), translate must be (0, 0, 150) and local +Z must point to world +Z (0, 0, 1)
+    let usda = emit_usda_string(&asset).unwrap();
+    assert!(
+        usda.contains("double3 xformOp:translate = (0, 0, 150)"),
+        "USDA:\n{usda}"
+    );
+    let orient_line = usda
+        .lines()
+        .find(|l| l.contains("quatf xformOp:orient = ("))
+        .expect("missing xformOp:orient");
+    let inner = orient_line
+        .split('(')
+        .nth(1)
+        .unwrap()
+        .split(')')
+        .next()
+        .unwrap();
+    let vals: Vec<f32> = inner
+        .split(',')
+        .map(|s| s.trim().parse::<f32>().unwrap())
+        .collect();
+    assert_eq!(vals.len(), 4);
+    // USDA quatf is (w, x, y, z) -> convert to (x, y, z, w)
+    let usd_up = rotate_vec_quat_xyzw([vals[1], vals[2], vals[3], vals[0]], [0.0, 0.0, 1.0]);
+    assert!(
+        usd_up[0].abs() < 1e-4 && usd_up[1].abs() < 1e-4 && (usd_up[2] - 1.0).abs() < 1e-4,
+        "USDA socket +Z should point +Z up, got {usd_up:?} (orient={vals:?})"
+    );
 }
 
 #[test]
@@ -408,11 +657,12 @@ fn glb_u16_boundary_and_u32_fallback_prevent_0xffff_restart() {
                     tangents: None,
                     uv0: vec![[0.0, 0.0]; n],
                     uv1: None,
+                    colors: None,
                     indices: vec![0, 2, 1, 0, 1, max_idx, 1, 2, max_idx, 2, 0, max_idx],
                 }],
             }],
             colliders: Vec::new(),
-
+            sockets: Vec::new(),
             diagnostics: Vec::new(),
         }
     };
@@ -429,7 +679,7 @@ fn glb_u16_boundary_and_u32_fallback_prevent_0xffff_restart() {
     };
 
     // 65,535 verts (max index 65,534): allowed in u16 (5123), no 0xFFFF
-    let glb_u16 = emit_glb_bytes(&mk_verts(65535), 0, false).unwrap();
+    let glb_u16 = emit_glb_bytes(&mk_verts(65535), 0, false, false).unwrap();
     assert_eq!(index_type(&glb_u16), 5123);
     let rep_u16 = verify_glb_bytes(&glb_u16);
     assert!(
@@ -439,7 +689,7 @@ fn glb_u16_boundary_and_u32_fallback_prevent_0xffff_restart() {
     );
 
     // 65,536 verts (max index 65,535): must promote to u32 (5125)
-    let glb_u32 = emit_glb_bytes(&mk_verts(65536), 0, false).unwrap();
+    let glb_u32 = emit_glb_bytes(&mk_verts(65536), 0, false, false).unwrap();
     assert_eq!(index_type(&glb_u32), 5125);
     let rep_u32 = verify_glb_bytes(&glb_u32);
     assert!(
@@ -461,7 +711,7 @@ fn mirrored_and_inward_wound_meshes_emit_outward_winding() {
     eval_script(&mut scene, Dialect::Pipe, script).unwrap();
     let cfg = UeExportConfig::for_profile("Mirrored", ExportProfile::Nanite);
     let a1 = compile_scene(&scene, &cfg).unwrap();
-    let rep1 = verify_glb_bytes(&emit_glb_bytes(&a1, 0, true).unwrap());
+    let rep1 = verify_glb_bytes(&emit_glb_bytes(&a1, 0, true, true).unwrap());
     assert!(rep1.ok, "mirrored scene GLB failed: {:?}", rep1.diagnostics);
 
     // 2. Direct inward-wound PolyMesh
@@ -489,8 +739,11 @@ fn mirrored_and_inward_wound_meshes_emit_outward_winding() {
 fn special_names_and_per_prim_usda_validator() {
     let mut cfg = UeExportConfig::for_profile("123-part", ExportProfile::Classic);
     cfg.prefix_sm = false;
+    cfg.socket_tags = vec!["top-1".into(), "top_1".into()];
 
     let mut m = forma_core::primitives::make_box(1.0, 1.0, 1.0, 0);
+    m.faces[0].tags.push("top-1".into());
+    m.faces[1].tags.push("top_1".into());
     m.materials.push(forma_core::mesh::Material {
         name: "bad\"\n\x07mat".into(),
         color: [0.5, 0.5, 0.5, 1.0],
@@ -499,7 +752,7 @@ fn special_names_and_per_prim_usda_validator() {
         ..Default::default()
     });
     let asset = compile_mesh(&m, Unit::Meter, &cfg).unwrap();
-    let glb = emit_glb_bytes(&asset, 0, true).unwrap();
+    let glb = emit_glb_bytes(&asset, 0, true, true).unwrap();
     let grep = verify_glb_bytes(&glb);
     assert!(grep.ok, "special-name GLB failed: {:?}", grep.diagnostics);
 
@@ -507,6 +760,8 @@ fn special_names_and_per_prim_usda_validator() {
     let urep = verify_usda_str(&usda);
     assert!(urep.ok, "special-name USDA failed: {:?}", urep.diagnostics);
     assert!(urep.render_tris > 0);
+    assert!(usda.contains("def Xform \"SOCKET_123_part_top_1\""));
+    assert!(usda.contains("def Xform \"SOCKET_123_part_top_1_01\""));
 
     // Per-prim validation rejects a second, open collider.
     let bad_second_collider = usda.replace(
@@ -547,7 +802,7 @@ fn large_box_uv_and_collinear_concave_ngon() {
     let mut cfg = UeExportConfig::for_profile("Ngon", ExportProfile::Nanite);
     cfg.collision.enabled = false;
     let a = compile_mesh(&m, Unit::Meter, &cfg).unwrap();
-    let rep = verify_glb_bytes(&emit_glb_bytes(&a, 0, false).unwrap());
+    let rep = verify_glb_bytes(&emit_glb_bytes(&a, 0, false, false).unwrap());
     assert!(rep.ok, "concave n-gon GLB failed: {:?}", rep.diagnostics);
 
     // 30,000 m box with BoxProj UV: must not saturate i32 weld keys
@@ -584,7 +839,7 @@ fn dropped_material_slot_in_lod_preserves_material_table_indices() {
     let asset = compile_scene(&scene, &cfg).unwrap();
     assert!(asset.materials.len() >= 2);
     for lod in &asset.lods {
-        let glb = emit_glb_bytes(&asset, lod.level, lod.level == 0).unwrap();
+        let glb = emit_glb_bytes(&asset, lod.level, lod.level == 0, lod.level == 0).unwrap();
         let rep = verify_glb_bytes(&glb);
         assert!(
             rep.ok,
@@ -602,6 +857,72 @@ fn dropped_material_slot_in_lod_preserves_material_table_indices() {
         "MultiMat USDA failed verify: {:?}",
         urep.diagnostics
     );
+}
+
+#[test]
+fn x_aligned_hollow_pipe_bsp_preserves_open_bore() {
+    let script = r#"
+    units("m")
+    pipe = cyl(0.5, 2.0, segs=24) | cut(cyl(0.3, 2.4)) | rot(0, 90, 0) | mat("steel")
+    "#;
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    eval_script(&mut scene, Dialect::Pipe, script).unwrap();
+
+    let mut cfg = UeExportConfig::for_profile("XPipe", ExportProfile::Nanite);
+    cfg.collision.decompose = true;
+    cfg.collision.max_hulls = 8;
+    let asset = compile_scene(&scene, &cfg).unwrap();
+    assert!(
+        asset.colliders.len() >= 2,
+        "expected hollow X-aligned pipe to decompose into >=2 hulls, got {}",
+        asset.colliders.len()
+    );
+
+    let glb = emit_glb_bytes(&asset, 0, true, true).unwrap();
+    let rep = verify_glb_bytes(&glb);
+    assert!(rep.ok, "XPipe GLB failed verify: {:?}", rep.diagnostics);
+
+    // Pipe center in Y-up IR: compute render vertex centroid (mid_x, cy, cz)
+    let prim = &asset.lods[0].primitives[0];
+    let (mut min_p, mut max_p) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for p in &prim.positions {
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+        }
+    }
+    let bore_center = [
+        0.5 * (min_p[0] + max_p[0]),
+        0.5 * (min_p[1] + max_p[1]),
+        0.5 * (min_p[2] + max_p[2]),
+    ];
+    // Pipe must span ~2.0m along X
+    assert!(max_p[0] - min_p[0] > 1.8, "expected X-aligned pipe");
+
+    // No convex hull collider may strictly contain the hollow bore centerline
+    for col in &asset.colliders {
+        let mut outside = false;
+        for tri in col.indices.chunks_exact(3) {
+            let v0 = Vec3::from_array(col.positions[tri[0] as usize].map(f64::from));
+            let v1 = Vec3::from_array(col.positions[tri[1] as usize].map(f64::from));
+            let v2 = Vec3::from_array(col.positions[tri[2] as usize].map(f64::from));
+            let n = (v1 - v0).cross(v2 - v0);
+            let nlen = n.len();
+            if nlen > 1e-12 {
+                let d = n.dot(Vec3::from_array(bore_center.map(f64::from)) - v0) / nlen;
+                if d > 0.05 {
+                    outside = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            outside,
+            "collider {} sealed the hollow X-aligned bore around {:?}",
+            col.name, bore_center
+        );
+    }
 }
 
 #[test]
@@ -661,7 +982,7 @@ fn box_proj_wall_uv_orientation_and_classic_lods() {
             "LOD{} lost BoxProj world-scale UV span: u=[{min_u},{max_u}] v=[{min_v},{max_v}]",
             lod.level
         );
-        let glb = emit_glb_bytes(&asset, lod.level, lod.level == 0).unwrap();
+        let glb = emit_glb_bytes(&asset, lod.level, lod.level == 0, lod.level == 0).unwrap();
         let rep = verify_glb_bytes(&glb);
         assert!(
             rep.ok,
@@ -688,6 +1009,7 @@ fn verify_glb_catches_cross_material_uv1_overlap() {
         tangents: Some(vec![[1.0, 0.0, 0.0, 1.0]; 3]),
         uv0: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
         uv1: Some(vec![[0.1, 0.1], [0.8, 0.1], [0.1, 0.8]]),
+        colors: None,
         indices: vec![0, 1, 2],
     };
     let prim1 = CompiledPrimitive {
@@ -698,6 +1020,7 @@ fn verify_glb_catches_cross_material_uv1_overlap() {
         uv0: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
         // Identical UV1 triangle on a second material slot -> must trigger UV1_OVERLAP
         uv1: Some(vec![[0.1, 0.1], [0.8, 0.1], [0.1, 0.8]]),
+        colors: None,
         indices: vec![0, 1, 2],
     };
     let asset = CompiledAsset {
@@ -721,10 +1044,10 @@ fn verify_glb_catches_cross_material_uv1_overlap() {
             primitives: vec![prim0, prim1],
         }],
         colliders: Vec::new(),
-
+        sockets: Vec::new(),
         diagnostics: Vec::new(),
     };
-    let glb = emit_glb_bytes(&asset, 0, false).unwrap();
+    let glb = emit_glb_bytes(&asset, 0, false, false).unwrap();
     let rep = verify_glb_bytes(&glb);
     assert!(
         rep.diagnostics.iter().any(|d| d.code == "UV1_OVERLAP"),
@@ -747,7 +1070,8 @@ fn emitters_and_validator_reject_inconsistent_ir() {
     assert!(compile_mesh(&bad_mesh, Unit::Meter, &cfg).is_err());
 
     // A closed solid supplies the baseline for the invalid IR mutations below.
-    let base_cfg = UeExportConfig::for_profile("Materials", ExportProfile::Classic);
+    let mut base_cfg = UeExportConfig::for_profile("Materials", ExportProfile::Classic);
+    base_cfg.vertex_masks = true;
     let base_prim = compile_mesh(
         &forma_core::primitives::make_box(1.0, 1.0, 1.0, 0),
         Unit::Meter,
@@ -789,7 +1113,7 @@ fn emitters_and_validator_reject_inconsistent_ir() {
             ],
             concavity: 0.0,
         }],
-
+        sockets: Vec::new(),
         diagnostics: Vec::new(),
     };
 
@@ -809,22 +1133,22 @@ fn emitters_and_validator_reject_inconsistent_ir() {
     // Empty materials rejected
     let mut no_mats = base_asset.clone();
     no_mats.materials.clear();
-    assert!(emit_glb_bytes(&no_mats, 0, false).is_err());
+    assert!(emit_glb_bytes(&no_mats, 0, false, false).is_err());
     assert!(emit_usda_string(&no_mats).is_err());
 
     // OOB prim.mat_id rejected
     let mut oob_mat = base_asset.clone();
     oob_mat.lods[0].primitives[0].mat_id = 3;
-    assert!(emit_glb_bytes(&oob_mat, 0, false).is_err());
+    assert!(emit_glb_bytes(&oob_mat, 0, false, false).is_err());
     assert!(emit_usda_string(&oob_mat).is_err());
 
     // Missing requested LOD rejected
-    assert!(emit_glb_bytes(&base_asset, 7, false).is_err());
+    assert!(emit_glb_bytes(&base_asset, 7, false, false).is_err());
 
     // Empty collider rejected
     let mut empty_col = base_asset.clone();
     empty_col.colliders[0].positions.clear();
-    assert!(emit_glb_bytes(&empty_col, 0, true).is_err());
+    assert!(emit_glb_bytes(&empty_col, 0, true, false).is_err());
     assert!(emit_usda_string(&empty_col).is_err());
 
     // Inconsistent UV1 presence across primitives in one LOD rejected
@@ -835,17 +1159,32 @@ fn emitters_and_validator_reject_inconsistent_ir() {
         metallic: 0.9,
         roughness: 0.2,
     });
-    let mut second_prim = base_prim;
+    let mut second_prim = base_prim.clone();
     second_prim.mat_id = 1;
     second_prim.uv1 = None;
     mixed_uv1.lods[0].primitives.push(second_prim);
-    assert!(emit_glb_bytes(&mixed_uv1, 0, false).is_err());
+    assert!(emit_glb_bytes(&mixed_uv1, 0, false, false).is_err());
     assert!(emit_usda_string(&mixed_uv1).is_err());
+
+    // Inconsistent colors presence across primitives in one LOD rejected
+    let mut mixed_col = base_asset.clone();
+    mixed_col.materials.push(CompiledMaterial {
+        name: "brass".into(),
+        color: [0.8, 0.6, 0.2, 1.0],
+        metallic: 0.9,
+        roughness: 0.2,
+    });
+    let mut second_prim_c = base_prim;
+    second_prim_c.mat_id = 1;
+    second_prim_c.colors = None;
+    mixed_col.lods[0].primitives.push(second_prim_c);
+    assert!(emit_glb_bytes(&mixed_col, 0, false, false).is_err());
+    assert!(emit_usda_string(&mixed_col).is_err());
 
     // OOB render primitive index rejected by emit_glb_bytes directly
     let mut oob_idx = base_asset;
     oob_idx.lods[0].primitives[0].indices[2] = 99;
-    assert!(emit_glb_bytes(&oob_idx, 0, false).is_err());
+    assert!(emit_glb_bytes(&oob_idx, 0, false, false).is_err());
 
     // Empty material table with non-zero face.mat_id rejected by validate_mesh_inputs
     let mut no_mats_bad_id = PolyMesh::new();
@@ -863,4 +1202,195 @@ fn emitters_and_validator_reject_inconsistent_ir() {
     let s2 = sliver.add_vert(Vec3::new(1.0, 1e-6, 0.0));
     sliver.add_face([s0, s1, s2].as_slice(), 0, None);
     assert!(compile_mesh(&sliver, Unit::Meter, &cfg).is_err());
+}
+
+#[test]
+fn cli_export_split_parts_lod_split_verify_and_errors() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_forma-ue");
+    let work = std::env::temp_dir().join(format!("forma_ue_cli_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    // 1. --split-parts with colliding normalized SM names (SM_crate and crate -> SM_crate & SM_crate_01)
+    let split_fm = work.join("split.fm");
+    std::fs::write(
+        &split_fm,
+        "units(\"m\")\nSM_crate = box(1,1,1) | mat(\"wood\")\ncrate = box(0.8,0.8,0.8, at=(2,0,0)) | mat(\"metal\")\n",
+    )
+    .unwrap();
+    let split_dir = work.join("split_out");
+    let out = Command::new(bin)
+        .args([
+            "export",
+            split_fm.to_str().unwrap(),
+            "--split-parts",
+            "--out-dir",
+            split_dir.to_str().unwrap(),
+            "--profile",
+            "classic",
+            "--lods",
+            "1.0,0.5",
+            "--lod-split",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "split-parts failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest_raw = std::fs::read_to_string(split_dir.join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    let parts = manifest["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["asset"], "SM_crate");
+    assert_eq!(parts[0]["file"], "SM_crate.glb");
+    assert_eq!(parts[1]["asset"], "SM_crate_01");
+    assert_eq!(parts[1]["file"], "SM_crate_01.glb");
+    assert!(split_dir.join("SM_crate_LOD0.glb").exists());
+    assert!(split_dir.join("SM_crate_01_LOD0.glb").exists());
+
+    // 2. CLI verify on valid GLB and invalid extension
+    let verify_ok = Command::new(bin)
+        .args([
+            "verify",
+            split_dir.join("SM_crate.glb").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(verify_ok.status.success());
+
+    let bad_usdc = work.join("bad.usdc");
+    std::fs::write(&bad_usdc, b"PXR-USDC").unwrap();
+    let verify_bad = Command::new(bin)
+        .args(["verify", bad_usdc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!verify_bad.status.success());
+
+    // 3. Invalid --lods must fail without writing output file
+    let bad_out = work.join("should_not_exist.glb");
+    let bad_lods = Command::new(bin)
+        .args([
+            "export",
+            split_fm.to_str().unwrap(),
+            "--out",
+            bad_out.to_str().unwrap(),
+            "--lods",
+            "1.0,0.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_lods.status.success());
+    assert!(!bad_out.exists());
+
+    // --max-hulls 0 must fail loudly instead of silently clamping
+    let bad_hulls = Command::new(bin)
+        .args([
+            "export",
+            split_fm.to_str().unwrap(),
+            "--out",
+            bad_out.to_str().unwrap(),
+            "--max-hulls",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_hulls.status.success());
+    assert!(!bad_out.exists());
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn mcp_stdio_initialize_ping_export_verify_and_error() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_forma-ue");
+    let work = std::env::temp_dir().join(format!("forma_ue_mcp_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let out_glb = work.join("mcp_box.glb");
+
+    let mut child = Command::new(bin)
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let reqs = [
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+            serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "ue_export",
+                    "arguments": {
+                        "code": "units(\"m\")\npart = box(1, 1, 1) | mat(\"steel\")",
+                        "out": out_glb.to_str().unwrap(),
+                        "profile": "nanite"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "ue_verify",
+                    "arguments": { "path": out_glb.to_str().unwrap() }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "ue_verify",
+                    "arguments": { "path": work.join("bad.usdc").to_str().unwrap() }
+                }
+            }),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    child.stdin.take();
+
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut responses = Vec::new();
+    for line in stdout.lines() {
+        let l = line.unwrap();
+        if !l.trim().is_empty() {
+            responses.push(serde_json::from_str::<serde_json::Value>(&l).unwrap());
+        }
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success());
+
+    assert_eq!(responses.len(), 6);
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "forma-ue");
+    assert_eq!(responses[1]["id"], 2);
+    assert!(responses[1]["result"].is_object());
+    assert_eq!(responses[2]["id"], 3);
+    assert_eq!(responses[2]["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(responses[3]["id"], 4);
+    assert_ne!(responses[3]["result"]["isError"], true);
+    assert!(out_glb.exists());
+    assert_eq!(responses[4]["id"], 5);
+    assert_ne!(responses[4]["result"]["isError"], true);
+    assert_eq!(responses[5]["id"], 6);
+    assert_eq!(responses[5]["result"]["isError"], true);
+
+    let _ = std::fs::remove_dir_all(&work);
 }

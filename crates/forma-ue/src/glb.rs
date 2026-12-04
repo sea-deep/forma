@@ -7,12 +7,13 @@
 //!   and places `UBX_`/`UCX_` colliders as sibling nodes.
 
 use crate::hygiene::{aabb_f32, canon_f32};
-use crate::{AssetEmitter, CompiledAsset};
+use crate::{AssetEmitter, CompiledAsset, CompiledSocket};
 use std::io::Write;
 
 pub struct GlbEmitter {
     pub lod_level: u8,
     pub include_colliders: bool,
+    pub include_sockets: bool,
 }
 
 impl Default for GlbEmitter {
@@ -20,13 +21,19 @@ impl Default for GlbEmitter {
         Self {
             lod_level: 0,
             include_colliders: true,
+            include_sockets: true,
         }
     }
 }
 
 impl AssetEmitter for GlbEmitter {
     fn emit(&self, asset: &CompiledAsset, out: &mut dyn Write) -> Result<(), String> {
-        let bytes = emit_glb_bytes(asset, self.lod_level, self.include_colliders)?;
+        let bytes = emit_glb_bytes(
+            asset,
+            self.lod_level,
+            self.include_colliders,
+            self.include_sockets,
+        )?;
         out.write_all(&bytes).map_err(|e| format!("write glb: {e}"))
     }
 }
@@ -105,6 +112,15 @@ fn append_f32x2(bin: &mut Vec<u8>, data: &[[f32; 2]]) -> (usize, usize) {
     (off, data.len() * 8)
 }
 
+fn append_u8x4(bin: &mut Vec<u8>, data: &[[u8; 4]]) -> (usize, usize) {
+    pad4_bin(bin);
+    let off = bin.len();
+    for v in data {
+        bin.extend_from_slice(v);
+    }
+    (off, data.len() * 4)
+}
+
 fn append_indices(bin: &mut Vec<u8>, vert_count: usize, indices: &[u32]) -> (usize, usize, u32) {
     pad4_bin(bin);
     let off = bin.len();
@@ -126,7 +142,74 @@ fn append_indices(bin: &mut Vec<u8>, vert_count: usize, indices: &[u32]) -> (usi
 }
 
 // ============================================================================
+// Tier 2 (Isolatable): Linear COLOR_0 vertex masks & Semantic SOCKET_ nodes
 // ============================================================================
+
+fn append_tier2_color_mask_attr(
+    cols: &[[u8; 4]],
+    bin: &mut Vec<u8>,
+    push_bv: &mut impl FnMut(usize, usize, u32) -> usize,
+    accs: &mut Vec<String>,
+    attrs: &mut String,
+) {
+    let (c_off, c_len) = append_u8x4(bin, cols);
+    let c_bv = push_bv(c_off, c_len, 34962);
+    let c_acc = accs.len();
+    accs.push(format!(
+        r#"{{"bufferView":{c_bv},"componentType":5121,"normalized":true,"count":{},"type":"VEC4"}}"#,
+        cols.len()
+    ));
+    attrs.push_str(&format!(r#","COLOR_0":{c_acc}"#));
+}
+
+fn normalize_socket_quat(q: [f32; 4]) -> [f32; 4] {
+    let len = ((q[0] as f64).powi(2)
+        + (q[1] as f64).powi(2)
+        + (q[2] as f64).powi(2)
+        + (q[3] as f64).powi(2))
+    .sqrt();
+    if len <= 1e-12 || !len.is_finite() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    [
+        canon_f32((q[0] as f64 / len) as f32),
+        canon_f32((q[1] as f64 / len) as f32),
+        canon_f32((q[2] as f64 / len) as f32),
+        canon_f32((q[3] as f64 / len) as f32),
+    ]
+}
+
+fn build_tier2_socket_nodes(
+    sockets: &[CompiledSocket],
+    base_node_idx: usize,
+) -> Result<(Vec<String>, Vec<usize>), String> {
+    let mut socket_nodes = Vec::with_capacity(sockets.len());
+    let mut child_indices = Vec::with_capacity(sockets.len());
+    for (si, s) in sockets.iter().enumerate() {
+        if s.translation.iter().any(|v| !v.is_finite())
+            || s.rotation_xyzw.iter().any(|v| !v.is_finite())
+        {
+            return Err(format!(
+                "GLB socket {si} ({}) has non-finite transform",
+                s.name
+            ));
+        }
+        let rot = normalize_socket_quat(s.rotation_xyzw);
+        child_indices.push(base_node_idx + socket_nodes.len());
+        socket_nodes.push(format!(
+            r#"{{"name":"{}","translation":[{},{},{}],"rotation":[{},{},{},{}]}}"#,
+            json_escape(&s.name),
+            canon_f32(s.translation[0]),
+            canon_f32(s.translation[1]),
+            canon_f32(s.translation[2]),
+            rot[0],
+            rot[1],
+            rot[2],
+            rot[3],
+        ));
+    }
+    Ok((socket_nodes, child_indices))
+}
 
 // ============================================================================
 // Tier 1: Core GLB 2.0 Scene, Materials, Geometry & Sibling Colliders
@@ -136,6 +219,7 @@ pub fn emit_glb_bytes(
     asset: &CompiledAsset,
     lod_level: u8,
     include_colliders: bool,
+    include_sockets: bool,
 ) -> Result<Vec<u8>, String> {
     if asset.materials.is_empty() {
         return Err("CompiledAsset has no materials".into());
@@ -161,6 +245,7 @@ pub fn emit_glb_bytes(
     }
     let expect_tan = lod.primitives[0].tangents.is_some();
     let expect_uv1 = lod.primitives[0].uv1.is_some();
+    let expect_col = lod.primitives[0].colors.is_some();
     for (pi, p) in lod.primitives.iter().enumerate() {
         if (p.mat_id as usize) >= asset.materials.len() {
             return Err(format!(
@@ -169,7 +254,10 @@ pub fn emit_glb_bytes(
                 asset.materials.len()
             ));
         }
-        if p.tangents.is_some() != expect_tan || p.uv1.is_some() != expect_uv1 {
+        if p.tangents.is_some() != expect_tan
+            || p.uv1.is_some() != expect_uv1
+            || p.colors.is_some() != expect_col
+        {
             return Err(format!(
                 "GLB primitive {pi} has inconsistent optional attribute presence in LOD{lod_level}"
             ));
@@ -201,6 +289,9 @@ pub fn emit_glb_bytes(
             .as_ref()
             .is_some_and(|t| t.len() != p.positions.len())
             || p.uv1.as_ref().is_some_and(|u| u.len() != p.positions.len())
+            || p.colors
+                .as_ref()
+                .is_some_and(|c| c.len() != p.positions.len())
         {
             return Err(format!(
                 "GLB primitive {pi} optional attribute length mismatch"
@@ -275,6 +366,10 @@ pub fn emit_glb_bytes(
             attrs.push_str(&format!(r#","TEXCOORD_1":{u1_acc}"#));
         }
 
+        if let Some(ref cols) = p.colors {
+            append_tier2_color_mask_attr(cols, &mut bin, &mut push_bv, &mut accs, &mut attrs);
+        }
+
         let (idx_off, idx_len, idx_ctype) = append_indices(&mut bin, p.positions.len(), &p.indices);
         let idx_bv = push_bv(idx_off, idx_len, 34963);
         let idx_acc = accs.len();
@@ -295,10 +390,28 @@ pub fn emit_glb_bytes(
         prim_jsons.join(",")
     )];
 
-    let mut nodes_json = vec![format!(
-        r#"{{"mesh":0,"name":"{}"}}"#,
-        json_escape(&asset.name)
-    )];
+    // Socket child nodes attached under root mesh node (Tier 2)
+    let (socket_nodes, root_children) = if include_sockets {
+        build_tier2_socket_nodes(&asset.sockets, 1)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let root_node = if root_children.is_empty() {
+        format!(r#"{{"mesh":0,"name":"{}"}}"#, json_escape(&asset.name))
+    } else {
+        let ch: Vec<String> = root_children.iter().map(|i| i.to_string()).collect();
+        format!(
+            r#"{{"mesh":0,"name":"{}","children":[{}]}}"#,
+            json_escape(&asset.name),
+            ch.join(",")
+        )
+    };
+
+    let mut nodes_json: Vec<String> =
+        Vec::with_capacity(1 + socket_nodes.len() + asset.colliders.len());
+    nodes_json.push(root_node);
+    nodes_json.extend(socket_nodes);
 
     let mut scene_nodes: Vec<String> = vec!["0".into()];
 

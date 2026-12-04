@@ -1,9 +1,12 @@
 //! Hygiene utilities: canonicalization, SM_ naming, pivot shifting, scene merging,
+//! semantic SOCKET_ extraction, and O(V+E) procedural RGBA8 vertex masks.
 
-use crate::PivotMode;
+use crate::{CompiledSocket, PivotMode};
 use forma_core::math::Vec3;
-use forma_core::mesh::{Face, Material, PolyMesh};
-
+use forma_core::mesh::{edge_key, Face, Material, PolyMesh};
+use forma_core::units::Unit;
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::PI;
 use std::sync::Arc;
 
 #[inline]
@@ -410,4 +413,236 @@ pub(crate) fn triangulate_corners_safe(mesh: &PolyMesh, fi: usize) -> Vec<[usize
         }
     }
     mesh.triangulate_face_corners(fi)
+}
+
+/// Extract semantic `SOCKET_<MeshName>_<Tag>` transforms (meters, Y-up RH) from `Face.tags`.
+pub fn extract_sockets(
+    mesh: &PolyMesh,
+    asset_name: &str,
+    tags: &[String],
+    unit: Unit,
+) -> Vec<CompiledSocket> {
+    if tags.is_empty() || mesh.faces.is_empty() {
+        return Vec::new();
+    }
+    let scale = unit.meters_per_unit();
+    let mut sorted_tags: Vec<String> = tags
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    sorted_tags.sort();
+    sorted_tags.dedup();
+
+    let mut out = Vec::new();
+    let mut names = BTreeSet::new();
+    for tag in sorted_tags {
+        let mut area_sum = 0.0f64;
+        let mut center_acc = Vec3::ZERO;
+        let mut normal_acc = Vec3::ZERO;
+        let mut pts: Vec<Vec3> = Vec::new();
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            if !f.has_tag(&tag) {
+                continue;
+            }
+            let area = mesh.face_area(fi);
+            if area <= 1e-12 {
+                continue;
+            }
+            let n = mesh.face_normal(fi);
+            let c = mesh.face_centroid(fi);
+            area_sum += area;
+            center_acc += c * area;
+            normal_acc += n * area;
+            for &vi in &f.verts {
+                pts.push(mesh.verts[vi]);
+            }
+        }
+        if area_sum <= 1e-12 {
+            continue;
+        }
+        let origin_zup = center_acc * (1.0 / area_sum);
+        let z_dir = if normal_acc.len_sq() > 1e-12 {
+            normal_acc.normalized()
+        } else {
+            Vec3::Z
+        };
+        let z_yup = Vec3::new(z_dir.x, z_dir.z, -z_dir.y).normalized();
+
+        // Build deterministic tangent basis in Y-up RH
+        let ref_up = if z_yup.y.abs() < 0.9 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        let mut x_yup = ref_up.cross(z_yup).normalized();
+        if !pts.is_empty() {
+            // Pick principal 2D spread direction in the tag plane if non-isotropic
+            let mut cxx = 0.0;
+            let mut cxy = 0.0;
+            let mut cyy = 0.0;
+            let y_tmp = z_yup.cross(x_yup).normalized();
+            for p in &pts {
+                let d = *p - origin_zup;
+                let dyup = Vec3::new(d.x, d.z, -d.y);
+                let px = dyup.dot(x_yup);
+                let py = dyup.dot(y_tmp);
+                cxx += px * px;
+                cxy += px * py;
+                cyy += py * py;
+            }
+            if (cxx - cyy).abs() + 2.0 * cxy.abs() > 1e-8 {
+                let theta = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
+                x_yup = (x_yup * theta.cos() + y_tmp * theta.sin()).normalized();
+            }
+        }
+        let y_yup = z_yup.cross(x_yup).normalized();
+        let rot = basis_to_quat_xyzw(x_yup, y_yup, z_yup);
+
+        let suffix = normalize_asset_name(&tag, None, false);
+        let base = format!("SOCKET_{asset_name}_{suffix}");
+        let mut name = base.clone();
+        let mut duplicate = 1;
+        while !names.insert(name.clone()) {
+            name = format!("{base}_{duplicate:02}");
+            duplicate += 1;
+        }
+        out.push(CompiledSocket {
+            name,
+            translation: zup_to_yup_pos(origin_zup, scale),
+            rotation_xyzw: rot,
+        });
+    }
+    out
+}
+
+fn basis_to_quat_xyzw(x: Vec3, y: Vec3, z: Vec3) -> [f32; 4] {
+    // 3x3 rotation matrix columns: x, y, z
+    let m00 = x.x;
+    let m01 = y.x;
+    let m02 = z.x;
+    let m10 = x.y;
+    let m11 = y.y;
+    let m12 = z.y;
+    let m20 = x.z;
+    let m21 = y.z;
+    let m22 = z.z;
+    let trace = m00 + m11 + m22;
+    let (qx, qy, qz, qw) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        (0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        ((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        ((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+    };
+    let len = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-12);
+    [
+        canon_f32((qx / len) as f32),
+        canon_f32((qy / len) as f32),
+        canon_f32((qz / len) as f32),
+        canon_f32((qw / len) as f32),
+    ]
+}
+
+/// Compute linear RGBA masks for cavity, edge wear, height and component variation.
+pub fn compute_vertex_masks(mesh: &PolyMesh) -> Vec<[u8; 4]> {
+    let nv = mesh.verts.len();
+    if nv == 0 || mesh.faces.is_empty() {
+        return Vec::new();
+    }
+    let face_n: Vec<Vec3> = (0..mesh.faces.len())
+        .map(|fi| mesh.face_normal(fi))
+        .collect();
+    let mut edge_faces: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let k = f.verts.len();
+        if k < 3 {
+            continue;
+        }
+        for i in 0..k {
+            let a = f.verts[i];
+            let b = f.verts[(i + 1) % k];
+            if a < nv && b < nv {
+                edge_faces.entry(edge_key(a, b)).or_default().push(fi);
+            }
+        }
+    }
+
+    let mut convex_acc = vec![0.0f64; nv];
+    let mut concave_acc = vec![0.0f64; nv];
+    let mut edge_cnt = vec![0usize; nv];
+
+    for (&(a, b), fis) in &edge_faces {
+        if fis.len() != 2 {
+            continue;
+        }
+        let n0 = face_n[fis[0]];
+        let n1 = face_n[fis[1]];
+        if n0.len_sq() < 1e-18 || n1.len_sq() < 1e-18 {
+            continue;
+        }
+        let dot = n0.dot(n1).clamp(-1.0, 1.0);
+        let angle = dot.acos();
+        // Determine convexity via vector from face 0 centroid to face 1 centroid
+        let c0 = mesh.face_centroid(fis[0]);
+        let c1 = mesh.face_centroid(fis[1]);
+        let convex = n0.dot(c1 - c0) < 0.0;
+        for v in [a, b] {
+            if convex {
+                convex_acc[v] += angle;
+            } else {
+                concave_acc[v] += angle;
+            }
+            edge_cnt[v] += 1;
+        }
+    }
+
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    for &v in &mesh.verts {
+        min_z = min_z.min(v.z);
+        max_z = max_z.max(v.z);
+    }
+    let inv_h = 1.0 / (max_z - min_z).max(1e-6);
+
+    let mut components: Vec<_> = (0..nv).collect();
+    for &(a, b) in edge_faces.keys() {
+        let root_a = component_root(&mut components, a);
+        let root_b = component_root(&mut components, b);
+        components[root_a.max(root_b)] = root_a.min(root_b);
+    }
+
+    (0..nv)
+        .map(|vi| {
+            let cnt = edge_cnt[vi].max(1) as f64;
+            let wear = (convex_acc[vi] / cnt / (0.65 * PI)).clamp(0.0, 1.0);
+            let cavity = (concave_acc[vi] / cnt / (0.65 * PI)).clamp(0.0, 1.0);
+            let component = component_root(&mut components, vi) as u64;
+            let blend = component
+                .wrapping_add(1)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                >> 56;
+            let grad = ((mesh.verts[vi].z - min_z) * inv_h).clamp(0.0, 1.0);
+            [
+                (cavity * 255.0).round() as u8,
+                (wear * 255.0).round() as u8,
+                (grad * 255.0).round() as u8,
+                blend as u8,
+            ]
+        })
+        .collect()
+}
+
+fn component_root(parent: &mut [usize], mut vertex: usize) -> usize {
+    while parent[vertex] != vertex {
+        parent[vertex] = parent[parent[vertex]];
+        vertex = parent[vertex];
+    }
+    vertex
 }

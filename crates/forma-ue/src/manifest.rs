@@ -113,6 +113,7 @@ pub struct InterchangeSettings {
     pub src_lightmap_index: u8,
     pub dst_lightmap_index: u8,
     pub interpret_lods: bool,
+    pub import_sockets: bool,
     pub build_nanite: bool,
 }
 
@@ -124,6 +125,7 @@ pub fn interchange_settings(profile: ExportProfile, collision: bool) -> Intercha
         src_lightmap_index: 0,
         dst_lightmap_index: 1,
         interpret_lods: profile != ExportProfile::Nanite,
+        import_sockets: false,
         build_nanite: profile == ExportProfile::Nanite,
     }
 }
@@ -153,8 +155,16 @@ pub struct ManifestAsset {
     pub files: Vec<ManifestFile>,
     pub materials: Vec<String>,
     pub colliders: usize,
+    pub sockets: Vec<ManifestSocket>,
     pub diagnostics: Vec<Diagnostic>,
     pub verify_ok: bool,
+}
+
+#[derive(Serialize)]
+pub struct ManifestSocket {
+    pub name: String,
+    pub translation_cm: [f64; 3],
+    pub rotation_xyzw: [f32; 4],
 }
 
 #[derive(Serialize)]
@@ -229,6 +239,19 @@ impl ManifestAsset {
             files,
             materials: asset.materials.iter().map(|m| m.name.clone()).collect(),
             colliders: asset.colliders.len(),
+            sockets: asset
+                .sockets
+                .iter()
+                .map(|socket| {
+                    let [x, y, z] = socket.translation;
+                    let [qx, qy, qz, qw] = socket.rotation_xyzw;
+                    ManifestSocket {
+                        name: socket.name.clone(),
+                        translation_cm: [x, -z, y].map(|value| f64::from(value) * 100.0),
+                        rotation_xyzw: [qx, -qz, qy, qw],
+                    }
+                })
+                .collect(),
             diagnostics: asset.diagnostics.clone(),
             verify_ok: true,
         })

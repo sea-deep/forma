@@ -6,7 +6,7 @@ use forma_ue::verify::{
 };
 use forma_ue::{
     ColliderKind, CompiledAsset, CompiledCollider, CompiledLod, CompiledMaterial,
-    CompiledPrimitive, DiagLevel, ExportProfile,
+    CompiledPrimitive, CompiledSocket, DiagLevel, ExportProfile,
 };
 use std::path::Path;
 use std::process::Command;
@@ -40,6 +40,7 @@ fn make_box_render_prim(
     x_off: f32,
     alpha_uv1_offset: f32,
     with_uv1: bool,
+    with_masks: bool,
 ) -> CompiledPrimitive {
     // 6 faces, 4 verts each = 24 verts so normals & UVs are clean and UV1 is non-overlapping
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
@@ -103,6 +104,7 @@ fn make_box_render_prim(
     let mut tangents = Vec::new();
     let mut uv0 = Vec::new();
     let mut uv1 = if with_uv1 { Some(Vec::new()) } else { None };
+    let mut colors = if with_masks { Some(Vec::new()) } else { None };
     let mut indices = Vec::new();
 
     for (fi, (n, quad)) in faces.iter().enumerate() {
@@ -135,6 +137,9 @@ fn make_box_render_prim(
             if let Some(ref mut u1) = uv1 {
                 u1.push(uv1_quad[ci]);
             }
+            if let Some(ref mut cs) = colors {
+                cs.push([200, 100, 50, 255]);
+            }
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
@@ -146,21 +151,26 @@ fn make_box_render_prim(
         tangents: Some(tangents),
         uv0,
         uv1,
-
+        colors,
         indices,
     }
 }
 
-fn make_sample_asset(alpha: f32, multi_lod: bool, with_uv1: bool) -> CompiledAsset {
+fn make_sample_asset(
+    alpha: f32,
+    multi_lod: bool,
+    with_uv1: bool,
+    with_masks: bool,
+) -> CompiledAsset {
     let (cpos, cind) = box_verts_and_indices(0.5, 0.5, 0.5, 0.0);
     let mut lods = vec![CompiledLod {
         level: 0,
-        primitives: vec![make_box_render_prim(0, 0.0, 0.0, with_uv1)],
+        primitives: vec![make_box_render_prim(0, 0.0, 0.0, with_uv1, with_masks)],
     }];
     if multi_lod {
         lods.push(CompiledLod {
             level: 1,
-            primitives: vec![make_box_render_prim(0, 0.0, 0.0, with_uv1)],
+            primitives: vec![make_box_render_prim(0, 0.0, 0.0, with_uv1, with_masks)],
         });
     }
     CompiledAsset {
@@ -179,17 +189,21 @@ fn make_sample_asset(alpha: f32, multi_lod: bool, with_uv1: bool) -> CompiledAss
             indices: cind,
             concavity: 0.0,
         }],
-
+        sockets: vec![CompiledSocket {
+            name: "SOCKET_top".into(),
+            translation: [0.0, 1.0, 0.0],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        }],
         diagnostics: Vec::new(),
     }
 }
 
 #[test]
 fn glb_and_usda_serialize_alpha_and_enforce_nanite_policy() {
-    let translucent = make_sample_asset(0.45, true, true);
+    let translucent = make_sample_asset(0.45, true, true, true);
 
     // GLB: must emit alphaMode: "BLEND"
-    let glb = emit_glb_bytes(&translucent, 0, true).unwrap();
+    let glb = emit_glb_bytes(&translucent, 0, true, true).unwrap();
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
     assert_eq!(gltf["materials"][0]["alphaMode"], "BLEND");
@@ -232,8 +246,8 @@ fn glb_and_usda_serialize_alpha_and_enforce_nanite_policy() {
         .any(|d| d.code == "NANITE_TRANSLUCENT"));
 
     // Opaque omits alphaMode: "BLEND" and passes Nanite
-    let opaque = make_sample_asset(1.0, false, false);
-    let glb_op = emit_glb_bytes(&opaque, 0, true).unwrap();
+    let opaque = make_sample_asset(1.0, false, false, false);
+    let glb_op = emit_glb_bytes(&opaque, 0, true, true).unwrap();
     let jlen_op = u32::from_le_bytes(glb_op[12..16].try_into().unwrap()) as usize;
     let gltf_op: serde_json::Value = serde_json::from_slice(&glb_op[20..20 + jlen_op]).unwrap();
     assert!(gltf_op["materials"][0].get("alphaMode").is_none());
@@ -245,7 +259,7 @@ fn glb_and_usda_serialize_alpha_and_enforce_nanite_policy() {
 
 #[test]
 fn usda_physics_api_and_name_independence_match_approved_spec() {
-    let asset = make_sample_asset(1.0, true, true);
+    let asset = make_sample_asset(1.0, true, true, false);
     let usda = emit_usda_string(&asset).unwrap();
 
     // Multi-LOD emits variantSet "LOD" with def Mesh "LOD0"/"LOD1" and name-independent Collision_00
@@ -429,8 +443,8 @@ def Xform "CustomProp" (
 
 #[test]
 fn verifier_options_enforce_policies_hulls_grid_and_budgets() {
-    let asset = make_sample_asset(1.0, false, false);
-    let glb = emit_glb_bytes(&asset, 0, true).unwrap();
+    let asset = make_sample_asset(1.0, false, false, false);
+    let glb = emit_glb_bytes(&asset, 0, true, false).unwrap();
     let usda = emit_usda_string(&asset).unwrap();
 
     // Missing UV1 fails Classic profile
@@ -443,7 +457,7 @@ fn verifier_options_enforce_policies_hulls_grid_and_budgets() {
     assert!(uc.diagnostics.iter().any(|d| d.code == "UV1_MISSING"));
 
     // Missing collision fails when require_collision = true
-    let glb_nocoll = emit_glb_bytes(&asset, 0, false).unwrap();
+    let glb_nocoll = emit_glb_bytes(&asset, 0, false, false).unwrap();
     let mut no_coll_asset = asset;
     no_coll_asset.colliders.clear();
     let usda_nocoll = emit_usda_string(&no_coll_asset).unwrap();
@@ -528,10 +542,10 @@ fn verifier_options_enforce_policies_hulls_grid_and_budgets() {
 
 #[test]
 fn glb_and_usda_reject_open_and_inward_colliders() {
-    let mut bad_col_asset = make_sample_asset(1.0, false, true);
+    let mut bad_col_asset = make_sample_asset(1.0, false, true, false);
     // Drop 2 triangles from the box collider -> open shell!
     bad_col_asset.colliders[0].indices.truncate(30);
-    let glb_open = emit_glb_bytes(&bad_col_asset, 0, true).unwrap();
+    let glb_open = emit_glb_bytes(&bad_col_asset, 0, true, false).unwrap();
     let usda_open = emit_usda_string(&bad_col_asset).unwrap();
     assert!(verify_glb_bytes(&glb_open)
         .diagnostics
@@ -543,11 +557,11 @@ fn glb_and_usda_reject_open_and_inward_colliders() {
         .any(|d| d.code == "COLLIDER_NOT_CLOSED"));
 
     // Flip winding of collider -> inward volume!
-    let mut flipped_asset = make_sample_asset(1.0, false, true);
+    let mut flipped_asset = make_sample_asset(1.0, false, true, false);
     for tri in flipped_asset.colliders[0].indices.chunks_exact_mut(3) {
         tri.swap(1, 2);
     }
-    let glb_flip = emit_glb_bytes(&flipped_asset, 0, true).unwrap();
+    let glb_flip = emit_glb_bytes(&flipped_asset, 0, true, false).unwrap();
     let usda_flip = emit_usda_string(&flipped_asset).unwrap();
     assert!(verify_glb_bytes(&glb_flip)
         .diagnostics
@@ -591,15 +605,15 @@ fn emitted_usda_passes_system_usdchecker_when_installed() {
             CompiledLod {
                 level: 0,
                 primitives: vec![
-                    make_box_render_prim(0, -0.6, 0.0, true),
-                    make_box_render_prim(1, 0.6, 0.45, true),
+                    make_box_render_prim(0, -0.6, 0.0, true, true),
+                    make_box_render_prim(1, 0.6, 0.45, true, true),
                 ],
             },
             CompiledLod {
                 level: 1,
                 primitives: vec![
-                    make_box_render_prim(0, -0.6, 0.0, true),
-                    make_box_render_prim(1, 0.6, 0.45, true),
+                    make_box_render_prim(0, -0.6, 0.0, true, true),
+                    make_box_render_prim(1, 0.6, 0.45, true, true),
                 ],
             },
         ],
@@ -610,7 +624,11 @@ fn emitted_usda_passes_system_usdchecker_when_installed() {
             indices: cind,
             concavity: 0.0,
         }],
-
+        sockets: vec![CompiledSocket {
+            name: "SOCKET_top".into(),
+            translation: [0.0, 1.0, 0.0],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        }],
         diagnostics: Vec::new(),
     };
 
@@ -637,7 +655,7 @@ fn emitted_usda_passes_system_usdchecker_when_installed() {
     );
 
     // Also verify single-LOD USDA with usdchecker
-    let single_asset = make_sample_asset(1.0, false, true);
+    let single_asset = make_sample_asset(1.0, false, true, false);
     let single_usda = emit_usda_string(&single_asset).unwrap();
     let single_path = work.join("single.usda");
     std::fs::write(&single_path, &single_usda).unwrap();
@@ -658,8 +676,8 @@ fn emitted_usda_passes_system_usdchecker_when_installed() {
 #[test]
 fn glb_and_usda_reject_bad_transforms_alpha_mode_and_nonconvex_hulls() {
     // 1. GLB alphaMode mismatch & non-identity scale & root translation
-    let asset = make_sample_asset(0.5, false, true);
-    let glb = emit_glb_bytes(&asset, 0, true).unwrap();
+    let asset = make_sample_asset(0.5, false, true, true);
+    let glb = emit_glb_bytes(&asset, 0, true, true).unwrap();
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let mut gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
     let bin = &glb[20 + json_len + 8..];
@@ -707,10 +725,10 @@ fn glb_and_usda_reject_bad_transforms_alpha_mode_and_nonconvex_hulls() {
         .any(|d| d.code == "GLB_ROOT_TRANSFORM"));
 
     // 2. Non-convex collider (indented star/diamond box) rejected in both GLB and USDA
-    let mut nonconvex_asset = make_sample_asset(1.0, false, true);
+    let mut nonconvex_asset = make_sample_asset(1.0, false, true, false);
     // Push vertex 4 inward toward center -> concave dimple!
     nonconvex_asset.colliders[0].positions[4] = [0.0, 0.5, 0.0];
-    let glb_nc = emit_glb_bytes(&nonconvex_asset, 0, true).unwrap();
+    let glb_nc = emit_glb_bytes(&nonconvex_asset, 0, true, false).unwrap();
     let usda_nc = emit_usda_string(&nonconvex_asset).unwrap();
     assert!(verify_glb_bytes(&glb_nc)
         .diagnostics
@@ -722,7 +740,7 @@ fn glb_and_usda_reject_bad_transforms_alpha_mode_and_nonconvex_hulls() {
         .any(|d| d.code == "COLLIDER_NONCONVEX"));
 
     // 3. USDA collider inside LOD variantSet, disabled collision, and non-identity xformOp:scale
-    let multi = make_sample_asset(1.0, true, true);
+    let multi = make_sample_asset(1.0, true, true, false);
     let usda_multi = emit_usda_string(&multi).unwrap();
     let disabled = usda_multi.replace(
         "bool physics:collisionEnabled = true",
@@ -769,7 +787,7 @@ fn rebuild_glb_bytes(gltf: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
 #[test]
 fn uv1_overlap_and_degenerate_are_errors_even_without_named_profile() {
     // 1. Overlapping UV1 on a closed solid must fail verify_glb_bytes / verify_usda_str (profile=None)
-    let mut overlap_asset = make_sample_asset(1.0, false, true);
+    let mut overlap_asset = make_sample_asset(1.0, false, true, false);
     {
         let uv1 = overlap_asset.lods[0].primitives[0].uv1.as_mut().unwrap();
         // Copy face 0's UV1 rect onto face 1 -> 100% overlap
@@ -777,7 +795,7 @@ fn uv1_overlap_and_degenerate_are_errors_even_without_named_profile() {
             uv1[4 + i] = uv1[i];
         }
     }
-    let glb_ov = emit_glb_bytes(&overlap_asset, 0, true).unwrap();
+    let glb_ov = emit_glb_bytes(&overlap_asset, 0, true, false).unwrap();
     let usda_ov = emit_usda_string(&overlap_asset).unwrap();
     let g_ov = verify_glb_bytes(&glb_ov);
     assert!(
@@ -806,13 +824,13 @@ fn uv1_overlap_and_degenerate_are_errors_even_without_named_profile() {
     assert!(!verify_usda_with_options(&usda_ov, &nanite).ok);
 
     // 2. Degenerate (zero-area / collapsed) UV1 triangle must fail without profile
-    let mut degen_asset = make_sample_asset(1.0, false, true);
+    let mut degen_asset = make_sample_asset(1.0, false, true, false);
     {
         let uv1 = degen_asset.lods[0].primitives[0].uv1.as_mut().unwrap();
         uv1[1] = uv1[0];
         uv1[2] = uv1[0];
     }
-    let glb_deg = emit_glb_bytes(&degen_asset, 0, true).unwrap();
+    let glb_deg = emit_glb_bytes(&degen_asset, 0, true, false).unwrap();
     let usda_deg = emit_usda_string(&degen_asset).unwrap();
     let g_deg = verify_glb_bytes(&glb_deg);
     assert!(
@@ -838,8 +856,8 @@ fn uv1_overlap_and_degenerate_are_errors_even_without_named_profile() {
 
 #[test]
 fn glb_rejects_orphan_meshes_as_errors() {
-    let asset = make_sample_asset(1.0, false, true);
-    let glb = emit_glb_bytes(&asset, 0, true).unwrap();
+    let asset = make_sample_asset(1.0, false, true, false);
+    let glb = emit_glb_bytes(&asset, 0, true, false).unwrap();
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let gltf_orig: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
     let bin = &glb[20 + json_len + 8..];
@@ -881,9 +899,9 @@ fn glb_rejects_orphan_meshes_as_errors() {
 fn render_meshes_reject_boundaries_and_inconsistent_winding_while_allowing_touching_closed_shells()
 {
     // 1. Open boundary render mesh (cube missing last 2 triangles) fails GLB & USDA
-    let mut open_asset = make_sample_asset(1.0, false, true);
+    let mut open_asset = make_sample_asset(1.0, false, true, false);
     open_asset.lods[0].primitives[0].indices.truncate(30);
-    let glb_open = emit_glb_bytes(&open_asset, 0, true).unwrap();
+    let glb_open = emit_glb_bytes(&open_asset, 0, true, false).unwrap();
     let usda_open = emit_usda_string(&open_asset).unwrap();
     let rep_go = verify_glb_bytes(&glb_open);
     assert!(!rep_open_ok(&rep_go, "RENDER_NOT_CLOSED"));
@@ -891,19 +909,19 @@ fn render_meshes_reject_boundaries_and_inconsistent_winding_while_allowing_touch
     assert!(!rep_open_ok(&rep_uo, "RENDER_NOT_CLOSED"));
 
     // 2. Single flipped face (inconsistent winding) fails GLB & USDA
-    let mut bad_wind = make_sample_asset(1.0, false, true);
+    let mut bad_wind = make_sample_asset(1.0, false, true, false);
     bad_wind.lods[0].primitives[0].indices.swap(1, 2);
-    let rep_gw = verify_glb_bytes(&emit_glb_bytes(&bad_wind, 0, true).unwrap());
+    let rep_gw = verify_glb_bytes(&emit_glb_bytes(&bad_wind, 0, true, false).unwrap());
     assert!(!rep_open_ok(&rep_gw, "RENDER_WINDING"));
     let rep_uw = verify_usda_str(&emit_usda_string(&bad_wind).unwrap());
     assert!(!rep_open_ok(&rep_uw, "RENDER_WINDING"));
 
     // 3. Wholly inverted (inward-wound) render mesh fails GLB & USDA
-    let mut inward = make_sample_asset(1.0, false, true);
+    let mut inward = make_sample_asset(1.0, false, true, false);
     for tri in inward.lods[0].primitives[0].indices.chunks_exact_mut(3) {
         tri.swap(1, 2);
     }
-    let rep_gi = verify_glb_bytes(&emit_glb_bytes(&inward, 0, true).unwrap());
+    let rep_gi = verify_glb_bytes(&emit_glb_bytes(&inward, 0, true, false).unwrap());
     assert!(!rep_open_ok(&rep_gi, "RENDER_WINDING"));
     let rep_ui = verify_usda_str(&emit_usda_string(&inward).unwrap());
     assert!(!rep_open_ok(&rep_ui, "RENDER_WINDING"));
@@ -922,7 +940,7 @@ fn render_meshes_reject_boundaries_and_inconsistent_winding_while_allowing_touch
         forma_lang::eval_script(&mut scene, forma_lang::Dialect::Pipe, script).unwrap();
         let cfg = forma_ue::UeExportConfig::for_profile("Touching", ExportProfile::Classic);
         let merged = forma_ue::compile::compile_scene(&scene, &cfg).unwrap();
-        let glb = emit_glb_bytes(&merged, 0, true).unwrap();
+        let glb = emit_glb_bytes(&merged, 0, true, false).unwrap();
         let usda = emit_usda_string(&merged).unwrap();
         let opts = VerifyOptions::for_profile(ExportProfile::Classic);
         let rg = verify_glb_with_options(&glb, &opts);
@@ -939,7 +957,7 @@ fn render_meshes_reject_boundaries_and_inconsistent_winding_while_allowing_touch
     let hcfg = forma_ue::UeExportConfig::for_profile("Hollow", ExportProfile::Nanite);
     let hasset = forma_ue::compile::compile_scene(&hscene, &hcfg).unwrap();
     let nopts = VerifyOptions::for_profile(ExportProfile::Nanite);
-    let hrg = verify_glb_with_options(&emit_glb_bytes(&hasset, 0, true).unwrap(), &nopts);
+    let hrg = verify_glb_with_options(&emit_glb_bytes(&hasset, 0, true, false).unwrap(), &nopts);
     assert!(hrg.ok, "hollow solid GLB failed: {:?}", hrg.diagnostics);
     let hru = verify_usda_with_options(&emit_usda_string(&hasset).unwrap(), &nopts);
     assert!(hru.ok, "hollow solid USDA failed: {:?}", hru.diagnostics);

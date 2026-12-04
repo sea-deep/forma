@@ -25,9 +25,23 @@ The compiler skips reduction for small meshes. Lightmap charts use a four-texel 
 - **USDA** uses right-handed Z-up centimetres. Enable Interpret LODs in the USD Stage importer. Each LOD variant contains a mesh named after the variant. Separate guide meshes use OpenUSD Physics schemas for collision.
 - **Verification** covers the formats produced by this exporter. Pass `--profile` for profile-specific gates. Use `--no-collision` when verifying an asset exported without collision and `--strict` to make studio budget warnings fail verification. The kit manifest lists the output paths relative to the manifest, SHA-256 hashes, physical extents, pivot mode, material slots and LODs.
 
+## Modular assets and MCP
+
+```sh
+target/release/forma-ue export kit.forma --split-parts --out-dir kit --format usda --pivot corner --grid-cm 10
+target/release/forma-ue export arch.forma --out SM_Arch.glb --collision decomp --sockets top --vertex-masks
+target/release/forma-ue --mcp
+```
+
+`--collision decomp` uses a voxel-guided, V-HACD-style plane search with convex hulls built from clipped triangles. `--sockets` accepts comma-separated Forma face tags. Interchange strips the `SOCKET_` prefix on GLB import. USDA sockets are spatial Xform markers for conversion after import. `--vertex-masks` writes linear RGBA channels for cavity, edge wear, height, and blend. USD also writes the corresponding named primvars.
+
+The MCP server advertises `ue_profiles`, `ue_export`, and `ue_verify`. Supply exactly one of `code` or `file` to `ue_export`, along with `out`, `usd`, or both. `ue_profiles` returns the available export options and import settings.
+
 ## Tests
 
 ```sh
 cargo test --locked --release -p forma-ue
 cargo clippy --locked -p forma-ue --all-targets -- -D warnings
 ```
+
+With Python's `tiktoken` installed, run `python3 crates/forma-ue/tests/mcp_budget.py target/release/forma-ue` to check the 350-token tool schema budget.

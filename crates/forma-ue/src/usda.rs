@@ -5,10 +5,11 @@
 //! - Converts Y-up RH meters in `CompiledAsset` -> Z-up RH centimeters (`(x*100, -z*100, y*100)`).
 //! - Flips UV `V` (`1.0 - v`) for OpenUSD's bottom-left origin and writes indexed `faceVarying` primvars.
 //! - Emits `UsdPreviewSurface` with `inputs:opacity` (alpha) and `inputs:diffuseColor`.
-//! - Places name-independent `purpose = "guide"` `UsdPhysics` colliders (`Collision_XX`) outside the LOD variants.
+//! - Places name-independent `purpose = "guide"` `UsdPhysics` colliders (`Collision_XX`) and
+//!   `SOCKET_` Xforms outside `variantSet "LOD"`.
 
 use crate::hygiene::{aabb_f32, canon_f32};
-use crate::{AssetEmitter, CompiledAsset, CompiledLod};
+use crate::{AssetEmitter, CompiledAsset, CompiledLod, CompiledSocket};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
@@ -55,6 +56,34 @@ fn yup_to_zup_dir(n: [f32; 3]) -> [f32; 3] {
     } else {
         [0.0, 0.0, 1.0]
     }
+}
+
+#[inline]
+fn yup_to_zup_quat_wxyz(q_xyzw: [f32; 4]) -> [f32; 4] {
+    // Left-multiply by +90 deg X rotation q_C = (cos45, sin45, 0, 0) so socket local axes
+    // (including +Z normal) map via (x, y, z) -> (x, -z, y) into Z-up world space.
+    let len = ((q_xyzw[0] as f64).powi(2)
+        + (q_xyzw[1] as f64).powi(2)
+        + (q_xyzw[2] as f64).powi(2)
+        + (q_xyzw[3] as f64).powi(2))
+    .sqrt();
+    let [x, y, z, w] = if len > 1e-12 && len.is_finite() {
+        [
+            q_xyzw[0] as f64 / len,
+            q_xyzw[1] as f64 / len,
+            q_xyzw[2] as f64 / len,
+            q_xyzw[3] as f64 / len,
+        ]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    [
+        canon_f32((s * (w - x)) as f32),
+        canon_f32((s * (w + x)) as f32),
+        canon_f32((s * (y - z)) as f32),
+        canon_f32((s * (y + z)) as f32),
+    ]
 }
 
 #[inline]
@@ -135,7 +164,74 @@ fn sanitize_prim_name(s: &str) -> String {
 }
 
 // ============================================================================
+// Tier 2 (Isolatable): displayColor/displayOpacity masks & SOCKET_ Xforms
 // ============================================================================
+
+fn emit_tier2_vertex_masks(
+    buf: &mut String,
+    indent: &str,
+    colors_rgb: &[[f32; 3]],
+    colors_a: &[f32],
+) {
+    buf.push_str(&format!("{indent}    color3f[] primvars:displayColor = "));
+    push_vec3_list(buf, colors_rgb);
+    buf.push_str(" (\n");
+    buf.push_str(&format!(
+        "{indent}        interpolation = \"faceVarying\"\n{indent}    )\n"
+    ));
+    emit_mask_channel(buf, indent, "displayOpacity", colors_a.iter().copied());
+    for (channel, name) in ["ao", "edgeWear", "height"].into_iter().enumerate() {
+        emit_mask_channel(buf, indent, name, colors_rgb.iter().map(|rgb| rgb[channel]));
+    }
+    emit_mask_channel(buf, indent, "blend", colors_a.iter().copied());
+}
+
+fn emit_mask_channel(
+    buf: &mut String,
+    indent: &str,
+    name: &str,
+    values: impl Iterator<Item = f32>,
+) {
+    buf.push_str(&format!("{indent}    float[] primvars:{name} = ["));
+    for (i, value) in values.enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        push_f32(buf, value);
+    }
+    buf.push_str("] (\n");
+    buf.push_str(&format!(
+        "{indent}        interpolation = \"faceVarying\"\n{indent}    )\n"
+    ));
+}
+
+fn emit_tier2_socket_xforms(
+    buf: &mut String,
+    sockets: &[CompiledSocket],
+    unique_sibling: &mut impl FnMut(&str) -> String,
+) {
+    for s in sockets {
+        let t = yup_to_zup_cm(s.translation);
+        let q = yup_to_zup_quat_wxyz(s.rotation_xyzw);
+        let sname = unique_sibling(&s.name);
+        buf.push_str(&format!("    def Xform \"{sname}\"\n    {{\n"));
+        buf.push_str("        double3 xformOp:translate = (");
+        push_f32(buf, t[0]);
+        buf.push_str(", ");
+        push_f32(buf, t[1]);
+        buf.push_str(", ");
+        push_f32(buf, t[2]);
+        buf.push_str(")\n        quatf xformOp:orient = (");
+        push_f32(buf, q[0]);
+        buf.push_str(", ");
+        push_f32(buf, q[1]);
+        buf.push_str(", ");
+        push_f32(buf, q[2]);
+        buf.push_str(", ");
+        push_f32(buf, q[3]);
+        buf.push_str(")\n        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\"]\n    }\n\n");
+    }
+}
 
 // ============================================================================
 // Tier 1: Core OpenUSD Render Mesh, Materials, GeomSubsets & Physics Colliders
@@ -160,6 +256,9 @@ fn emit_lod_mesh(
     let mut uv1_pool: Vec<[f32; 2]> = Vec::new();
     let mut uv1_indices: Vec<u32> = Vec::new();
     let mut uv1_map: BTreeMap<[i64; 2], u32> = BTreeMap::new();
+    let mut has_colors = false;
+    let mut colors_rgb: Vec<[f32; 3]> = Vec::new();
+    let mut colors_a: Vec<f32> = Vec::new();
     let mut subsets: Vec<(u16, Vec<u32>)> = Vec::new();
 
     for prim in &lod.primitives {
@@ -206,6 +305,17 @@ fn emit_lod_mesh(
                         idx
                     });
                     uv1_indices.push(ui1);
+                }
+
+                if let Some(ref cols) = prim.colors {
+                    has_colors = true;
+                    let c = cols[vi];
+                    colors_rgb.push([
+                        c[0] as f32 / 255.0,
+                        c[1] as f32 / 255.0,
+                        c[2] as f32 / 255.0,
+                    ]);
+                    colors_a.push(c[3] as f32 / 255.0);
                 }
             }
         }
@@ -284,6 +394,10 @@ fn emit_lod_mesh(
         buf.push('\n');
     }
 
+    if has_colors {
+        emit_tier2_vertex_masks(buf, indent, &colors_rgb, &colors_a);
+    }
+
     for (mat_id, faces) in subsets {
         let mid = mat_id as usize;
         let mname = &mat_prims[mid];
@@ -335,6 +449,16 @@ fn validate_usda_asset(asset: &CompiledAsset) -> Result<(), String> {
             ));
         }
     }
+    for (si, s) in asset.sockets.iter().enumerate() {
+        if s.translation.iter().any(|v| !v.is_finite())
+            || s.rotation_xyzw.iter().any(|v| !v.is_finite())
+        {
+            return Err(format!(
+                "USDA socket {si} ({}) has non-finite transform",
+                s.name
+            ));
+        }
+    }
     for (ci, col) in asset.colliders.iter().enumerate() {
         if col.positions.is_empty() || col.indices.is_empty() {
             return Err(format!("USDA collider {ci} ({}) is empty", col.name));
@@ -365,6 +489,7 @@ fn validate_usda_asset(asset: &CompiledAsset) -> Result<(), String> {
             return Err(format!("USDA LOD{} has no primitives", lod.level));
         }
         let expect_uv1 = lod.primitives[0].uv1.is_some();
+        let expect_col = lod.primitives[0].colors.is_some();
         let mut seen_mats = BTreeSet::new();
         for (pi, p) in lod.primitives.iter().enumerate() {
             if (p.mat_id as usize) >= asset.materials.len() {
@@ -397,13 +522,15 @@ fn validate_usda_asset(asset: &CompiledAsset) -> Result<(), String> {
                     lod.level
                 ));
             }
-            if p.uv1.is_some() != expect_uv1 {
+            if p.uv1.is_some() != expect_uv1 || p.colors.is_some() != expect_col {
                 return Err(format!(
-                    "USDA LOD{} primitive {pi} has inconsistent UV1 presence",
+                    "USDA LOD{} primitive {pi} has inconsistent uv1/colors presence",
                     lod.level
                 ));
             }
-            if p.uv1.as_ref().is_some_and(|u| u.len() != nv) {
+            if p.uv1.as_ref().is_some_and(|u| u.len() != nv)
+                || p.colors.as_ref().is_some_and(|c| c.len() != nv)
+            {
                 return Err(format!(
                     "USDA LOD{} primitive {pi} optional attribute length mismatch",
                     lod.level
@@ -505,6 +632,9 @@ pub fn emit_usda_string(asset: &CompiledAsset) -> Result<String, String> {
     } else {
         None
     };
+
+    // Semantic sockets outside VariantSet (Tier 2)
+    emit_tier2_socket_xforms(&mut buf, &asset.sockets, &mut unique_sibling);
 
     // Name-independent OpenUSD Physics collision prims outside VariantSet
     for (ci, col) in asset.colliders.iter().enumerate() {

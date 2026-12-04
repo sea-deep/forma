@@ -58,6 +58,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-ue"
+version = "0.4.5"
+dependencies = [
+ "forma-core",
+ "forma-lang",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "forma-wasm"
 version = "0.4.5"
 dependencies = [

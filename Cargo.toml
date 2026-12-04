@@ -8,6 +8,7 @@ members = [
     "crates/forma-server",
     "crates/forma-wasm",
     "crates/forma-print",
+    "crates/forma-ue",
 ]
 default-members = [
     "crates/forma-core",

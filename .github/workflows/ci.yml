@@ -25,7 +25,7 @@ jobs:
       - name: Run Rust workspace test suite
         run: >
           cargo test --locked --release
-          -p forma-core -p forma-lang -p forma-cli -p forma-mcp -p forma-server
+          -p forma-core -p forma-lang -p forma-cli -p forma-mcp -p forma-server -p forma-ue
           -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
 
   wasm-npm-smoke:

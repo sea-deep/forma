@@ -1,0 +1,20 @@
+[package]
+name = "forma-ue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Opt-in Unreal Engine static mesh compiler and verifier for Forma"
+
+[[bin]]
+name = "forma-ue"
+path = "src/main.rs"
+
+[dependencies]
+forma-core = { path = "../forma-core" }
+forma-lang = { path = "../forma-lang" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true

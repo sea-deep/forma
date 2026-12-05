@@ -297,6 +297,7 @@ fn uv1_checker_catches_coincident_triangles_and_allows_shared_edges() {
             color: [0.8, 0.8, 0.8, 1.0],
             metallic: 0.0,
             roughness: 0.5,
+            ..Default::default()
         }],
         lods: vec![CompiledLod {
             level: 0,
@@ -398,6 +399,7 @@ fn glb_u16_boundary_and_u32_fallback_prevent_0xffff_restart() {
                 color: [0.5, 0.5, 0.5, 1.0],
                 metallic: 0.0,
                 roughness: 0.5,
+                ..Default::default()
             }],
             lods: vec![CompiledLod {
                 level: 0,
@@ -708,12 +710,14 @@ fn verify_glb_catches_cross_material_uv1_overlap() {
                 color: [0.5, 0.5, 0.5, 1.0],
                 metallic: 0.0,
                 roughness: 0.5,
+                ..Default::default()
             },
             CompiledMaterial {
                 name: "mat_b".into(),
                 color: [0.6, 0.4, 0.4, 1.0],
                 metallic: 0.0,
                 roughness: 0.5,
+                ..Default::default()
             },
         ],
         lods: vec![CompiledLod {
@@ -765,6 +769,7 @@ fn emitters_and_validator_reject_inconsistent_ir() {
             color: [0.5, 0.5, 0.5, 1.0],
             metallic: 0.9,
             roughness: 0.3,
+            ..Default::default()
         }],
         lods: vec![CompiledLod {
             level: 0,
@@ -834,6 +839,7 @@ fn emitters_and_validator_reject_inconsistent_ir() {
         color: [0.8, 0.6, 0.2, 1.0],
         metallic: 0.9,
         roughness: 0.2,
+        ..Default::default()
     });
     let mut second_prim = base_prim;
     second_prim.mat_id = 1;

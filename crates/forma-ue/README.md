@@ -11,7 +11,7 @@ FORMA
 target/release/forma-ue verify SM_Crate.glb --profile classic --strict --json
 ```
 
-Export merges named parts into one multi-material asset by default. Use `--last-part` to export the last assigned part. `--pivot bottom-center` grounds the asset at its horizontal centre, `corner` anchors the minimum corner, and `origin` preserves the authored origin. `--uv0 box` uses a 100 cm repeat by default. Set `--uv-period-cm` to change the physical repeat or use `--uv0 lscm` or `--uv0 preserve`.
+Export merges named parts into one multi-material asset by default and preserves their authored shading. Use `--last-part` to export the last assigned part. `--pivot bottom-center` grounds the asset at its horizontal centre, `corner` anchors the minimum corner, and `origin` preserves the authored origin. `--uv0 box` uses a 100 cm repeat by default. Set `--uv-period-cm` to change the physical repeat or use `--uv0 lscm` or `--uv0 preserve`.
 
 | Profile | LOD ratios | Lightmap UV1 | Collision hull limit |
 |---|---|---|---|
@@ -24,6 +24,8 @@ The compiler skips reduction for small meshes. Lightmap charts use a four-texel 
 - **GLB** uses right-handed Y-up metres. Editor Interchange converts to centimetres. Enable import collision according to mesh name to pick up `UBX_` and `UCX_` nodes. `--split-lods` writes individual GLBs and a kit manifest for assembly in Unreal.
 - **USDA** uses right-handed Z-up centimetres. Enable Interpret LODs in the USD Stage importer. Each LOD variant contains a mesh named after the variant. Separate guide meshes use OpenUSD Physics schemas for collision.
 - **Verification** covers the formats produced by this exporter. Pass `--profile` for profile-specific gates. Use `--no-collision` when verifying an asset exported without collision and `--strict` to make studio budget warnings fail verification. The kit manifest lists the output paths relative to the manifest, SHA-256 hashes, physical extents, pivot mode, material slots and LODs.
+
+GLB retains authored emission, transmission, IOR, and two-sided material flags. USDA supplies emission and IOR through `UsdPreviewSurface` and approximates transmission as `alpha × (1 − transmission)`. The material also stores the authored alpha and transmission as custom attributes. USDA sidedness applies to the entire LOD mesh when any of its material slots requests two-sided rendering.
 
 ## Tests
 

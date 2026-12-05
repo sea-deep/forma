@@ -10,6 +10,9 @@
 
 use crate::hygiene::aabb_f32;
 use crate::{DiagLevel, Diagnostic, ExportProfile};
+use forma_core::boolean::{check_overlapping_components, OverlapCheck};
+use forma_core::math::{Aabb, Vec3};
+use forma_core::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,10 +104,11 @@ fn position_key(p: [f32; 3]) -> [u32; 3] {
 
 /// Verify closed watertight manifoldness, positive outward volume, half-space convexity,
 /// vertex budget, and minimum thickness on a collision hull in meters.
-fn verify_hull_geometry_m(
+pub(crate) fn verify_hull_geometry(
     name: &str,
     pos: &[[f32; 3]],
     inds: &[u32],
+    metres_per_unit: f64,
     opts: &VerifyOptions,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -151,13 +155,15 @@ fn verify_hull_geometry_m(
     }
 
     let mut dir_edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let (cmin, cmax) = aabb_f32(pos);
-    let diag = (((cmax[0] - cmin[0]) as f64).powi(2)
-        + ((cmax[1] - cmin[1]) as f64).powi(2)
-        + ((cmax[2] - cmin[2]) as f64).powi(2))
-    .sqrt();
-    let convex_tol = (1e-4_f64).max(1e-5 * diag);
-    let o = [pos[0][0] as f64, pos[0][1] as f64, pos[0][2] as f64];
+    let (min, max) = aabb_f32(pos);
+    let ext = (Vec3::from_array(max.map(f64::from)) - Vec3::from_array(min.map(f64::from)))
+        * metres_per_unit;
+    let convex_tol = (1e-4_f64).max(1e-5 * ext.len());
+    let points: Vec<_> = pos
+        .iter()
+        .map(|p| Vec3::from_array(p.map(f64::from)) * metres_per_unit)
+        .collect();
+    let origin = points[0];
     let mut vol6 = 0.0f64;
     let mut bad_convex = false;
     let mut degen_tri = false;
@@ -185,39 +191,18 @@ fn verify_hull_geometry_m(
             *dir_edges.entry((w2, w0)).or_insert(0) += 1;
         }
 
-        let a = pos[i0];
-        let b = pos[i1];
-        let c = pos[i2];
-        let ax = a[0] as f64 - o[0];
-        let ay = a[1] as f64 - o[1];
-        let az = a[2] as f64 - o[2];
-        let bx = b[0] as f64 - o[0];
-        let by = b[1] as f64 - o[1];
-        let bz = b[2] as f64 - o[2];
-        let cx = c[0] as f64 - o[0];
-        let cy = c[1] as f64 - o[1];
-        let cz = c[2] as f64 - o[2];
-        vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        let [a, b, c] = [points[i0], points[i1], points[i2]];
+        vol6 += (a - origin).dot((b - origin).cross(c - origin));
 
-        let ab = [bx - ax, by - ay, bz - az];
-        let ac = [cx - ax, cy - ay, cz - az];
-        let nx = ab[1] * ac[2] - ab[2] * ac[1];
-        let ny = ab[2] * ac[0] - ab[0] * ac[2];
-        let nz = ab[0] * ac[1] - ab[1] * ac[0];
-        let nl = (nx * nx + ny * ny + nz * nz).sqrt();
-        if nl <= 1e-12 {
+        let normal = (b - a).cross(c - a);
+        let len = normal.len();
+        if len <= 1e-12 {
             degen_tri = true;
         } else if !bad_convex {
-            let (unx, uny, unz) = (nx / nl, ny / nl, nz / nl);
-            for vp in pos {
-                let d = unx * (vp[0] as f64 - a[0] as f64)
-                    + uny * (vp[1] as f64 - a[1] as f64)
-                    + unz * (vp[2] as f64 - a[2] as f64);
-                if d > convex_tol {
-                    bad_convex = true;
-                    break;
-                }
-            }
+            let unit_normal = normal / len;
+            bad_convex = points
+                .iter()
+                .any(|&point| unit_normal.dot(point - a) > convex_tol);
         }
     }
 
@@ -257,9 +242,7 @@ fn verify_hull_geometry_m(
             format!("{name}: hull failed half-space convexity check"),
         );
     }
-    let min_ext = (cmax[0] - cmin[0])
-        .min(cmax[1] - cmin[1])
-        .min(cmax[2] - cmin[2]);
+    let min_ext = ext.x.min(ext.y).min(ext.z);
     if min_ext < 0.008 {
         push_policy(
             diags,
@@ -413,7 +396,7 @@ fn check_render_degenerate_tris_m(
 /// Check closedness, consistent winding, and positive outward volume across all primitives of a
 /// render mesh (positions in meters, welded by quantized position). Allows valid non-boolean
 /// merging of touching closed shells (`fwd == bwd >= 1` parallel incidence multiplicity).
-fn check_render_mesh_topology_m(
+pub(crate) fn check_render_mesh_topology_m(
     mname: &str,
     prims: &[(&[[f32; 3]], &[u32])],
     diags: &mut Vec<Diagnostic>,
@@ -468,7 +451,7 @@ fn check_render_mesh_topology_m(
     }
 
     let mut edge_counts: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
-    let mut tri_entries: Vec<(usize, f64)> = Vec::with_capacity(total_tris);
+    let mut tri_entries: Vec<([usize; 3], f64)> = Vec::with_capacity(total_tris);
     let mut total_vol6 = 0.0f64;
 
     for (&(pos, inds), vids) in prims.iter().zip(prim_vids.iter()) {
@@ -511,7 +494,7 @@ fn check_render_mesh_topology_m(
             let dv6 =
                 ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
             total_vol6 += dv6;
-            tri_entries.push((w0, dv6));
+            tri_entries.push(([w0, w1, w2], dv6));
         }
     }
 
@@ -540,55 +523,136 @@ fn check_render_mesh_topology_m(
         );
     }
 
-    if boundary_edges == 0 && winding_edges == 0 {
-        if total_vol6 <= 1e-15 {
-            push_err(
-                diags,
-                "RENDER_WINDING",
-                format!("{mname}: render mesh has inward or zero signed volume"),
-            );
+    if boundary_edges != 0 || winding_edges != 0 {
+        return;
+    }
+    if total_vol6 <= 1e-15 {
+        push_err(
+            diags,
+            "RENDER_WINDING",
+            format!("{mname}: render mesh has inward or zero signed volume"),
+        );
+        return;
+    }
+
+    let mut shells: BTreeMap<usize, RenderShell> = BTreeMap::new();
+    for (tri, volume6) in tri_entries {
+        let root = uf_find(&mut parent, tri[0]);
+        let shell = shells.entry(root).or_default();
+        shell.triangles.push(tri);
+        shell.volume6 += volume6;
+        for index in tri {
+            let pt = Vec3::from_array(welded_pos[index]);
+            shell.bounds.include(pt);
+        }
+    }
+    let vertices: Vec<_> = welded_pos.into_iter().map(Vec3::from_array).collect();
+    let mut budget = 5_000_000usize;
+    for shell in shells.values().filter(|shell| shell.volume6 <= 1e-15) {
+        let result = if shell.volume6 < -1e-15 {
+            find_parent_shell(shell, shells.values(), &vertices, &mut budget)
         } else {
-            let mut comp_vol: BTreeMap<usize, f64> = BTreeMap::new();
-            let mut comp_aabb: BTreeMap<usize, ([f64; 3], [f64; 3])> = BTreeMap::new();
-            for (v, &p) in welded_pos.iter().enumerate() {
-                let r = uf_find(&mut parent, v);
-                let bb = comp_aabb
-                    .entry(r)
-                    .or_insert(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
-                for (k, &pk) in p.iter().enumerate() {
-                    bb.0[k] = bb.0[k].min(pk);
-                    bb.1[k] = bb.1[k].max(pk);
-                }
+            Ok(None)
+        };
+        match result {
+            Ok(Some(parent)) if parent.volume6 > 1e-15 => {}
+            Ok(_) => {
+                push_err(
+                    diags,
+                    "RENDER_WINDING",
+                    format!("{mname}: render mesh contains an inward-wound or zero-volume exterior shell"),
+                );
+                break;
             }
-            for (w0, dv6) in tri_entries {
-                let r = uf_find(&mut parent, w0);
-                *comp_vol.entry(r).or_insert(0.0) += dv6;
-            }
-            let pos_aabbs: Vec<([f64; 3], [f64; 3])> = comp_vol
-                .iter()
-                .filter(|(_, &v)| v > 1e-15)
-                .filter_map(|(r, _)| comp_aabb.get(r).copied())
-                .collect();
-            for (r, &v) in &comp_vol {
-                if v <= 1e-15 {
-                    let Some((mn, mx)) = comp_aabb.get(r) else {
-                        continue;
-                    };
-                    let enclosed = pos_aabbs.iter().any(|(pmn, pmx)| {
-                        (0..3).all(|k| mn[k] >= pmn[k] - 1e-4 && mx[k] <= pmx[k] + 1e-4)
-                    });
-                    if !enclosed {
-                        push_err(
-                            diags,
-                            "RENDER_WINDING",
-                            format!("{mname}: render mesh contains an inward-wound or zero-volume shell"),
-                        );
-                        break;
-                    }
-                }
+            Err(()) => {
+                push_err(
+                    diags,
+                    "RENDER_CONTAINMENT_UNVERIFIED",
+                    format!(
+                        "{mname}: could not verify render shell containment within the work budget"
+                    ),
+                );
+                break;
             }
         }
     }
+}
+
+struct RenderShell {
+    bounds: Aabb,
+    volume6: f64,
+    triangles: Vec<[usize; 3]>,
+}
+
+impl Default for RenderShell {
+    fn default() -> Self {
+        Self {
+            bounds: Aabb::empty(),
+            volume6: 0.0,
+            triangles: Vec::new(),
+        }
+    }
+}
+
+fn find_parent_shell<'a>(
+    inner: &RenderShell,
+    shells: impl Iterator<Item = &'a RenderShell>,
+    vertices: &[Vec3],
+    budget: &mut usize,
+) -> Result<Option<&'a RenderShell>, ()> {
+    let mut parents = Vec::new();
+    for outer in shells {
+        *budget = budget.checked_sub(1).ok_or(())?;
+        if outer.volume6.abs() > inner.volume6.abs()
+            && outer.bounds.min.min(inner.bounds.min) == outer.bounds.min
+            && outer.bounds.max.max(inner.bounds.max) == outer.bounds.max
+        {
+            parents.push(outer);
+        }
+    }
+    parents.sort_by(|a, b| a.volume6.abs().total_cmp(&b.volume6.abs()));
+    let point = vertices[inner.triangles[0][0]];
+    for outer in parents {
+        *budget = budget
+            .checked_sub(outer.triangles.len() + inner.triangles.len())
+            .ok_or(())?;
+        // A closed shell subtends 4π steradians around an interior point.
+        // Checking boundary intersection separately also rejects a shell that
+        // starts inside but crosses a concave wall.
+        let angle: f64 = outer
+            .triangles
+            .iter()
+            .map(|&tri| {
+                let [a, b, c] = tri.map(|index| vertices[index] - point);
+                let denominator = a.len() * b.len() * c.len()
+                    + a.dot(b) * c.len()
+                    + b.dot(c) * a.len()
+                    + c.dot(a) * b.len();
+                2.0 * a.dot(b.cross(c)).atan2(denominator)
+            })
+            .sum();
+        if angle.abs() <= 2.0 * std::f64::consts::PI {
+            continue;
+        }
+        let mut mesh = PolyMesh::new();
+        let mut remap = BTreeMap::new();
+        for tri in inner.triangles.iter().chain(&outer.triangles) {
+            let ids = tri.map(|index| {
+                *remap
+                    .entry(index)
+                    .or_insert_with(|| mesh.add_vert(vertices[index]))
+            });
+            mesh.add_face(Vec::from(ids), 0, None);
+        }
+        // The core checks boundary crossings for either winding. Here the
+        // inner shell is inward, so its solid-overlap shortcut does not apply.
+        match check_overlapping_components(&mesh) {
+            OverlapCheck::Clear => return Ok(Some(outer)),
+            OverlapCheck::Overlap => return Ok(None),
+            OverlapCheck::Unverified => return Err(()),
+        }
+    }
+    Ok(None)
 }
 
 fn is_grid_aligned(val_cm: f32, grid_cm: f32) -> bool {
@@ -1225,7 +1289,7 @@ pub fn verify_glb_with_options(bytes: &[u8], opts: &VerifyOptions) -> VerifyRepo
             .and_then(|t| t.get("transmissionFactor"))
             .and_then(|v| v.as_f64())
         {
-            if trans.is_finite() && trans > 1e-4 {
+            if trans.is_finite() && trans > 0.0 {
                 mat_translucent[mi] = true;
             }
         }
@@ -1757,7 +1821,7 @@ pub fn verify_glb_with_options(bytes: &[u8], opts: &VerifyOptions) -> VerifyRepo
                     }
 
                     if is_collider {
-                        verify_hull_geometry_m(mname, &pos, &inds, opts, &mut diags);
+                        verify_hull_geometry(mname, &pos, &inds, 1.0, opts, &mut diags);
                         continue;
                     }
 
@@ -2846,6 +2910,27 @@ pub fn verify_usda_with_options(usda: &str, opts: &VerifyOptions) -> VerifyRepor
             mat_paths.insert(p.path.clone());
             let mut found_surface = false;
             let mut translucent = false;
+            if let Some(attr) = p.attrs.get("forma:transmission") {
+                match attr.value_f64 {
+                    Some(transmission) if transmission > 0.0 && transmission <= 1.0 => {
+                        translucent = true;
+                        diags.push(Diagnostic {
+                            level: DiagLevel::Info,
+                            code: "USD_TRANSMISSION_APPROXIMATED".into(),
+                            message: format!(
+                                "{}: UsdPreviewSurface approximates transmission with opacity",
+                                p.name
+                            ),
+                        });
+                    }
+                    Some(0.0) => {}
+                    _ => push_err(
+                        &mut diags,
+                        "USD_BAD_MATERIAL",
+                        format!("{}: forma:transmission out of [0,1]", p.name),
+                    ),
+                }
+            }
             for ch in &p.children {
                 if ch.prim_type == "Shader"
                     && ch.attrs.get("info:id").and_then(|a| a.value_str.as_deref())
@@ -3066,11 +3151,7 @@ pub fn verify_usda_with_options(usda: &str, opts: &VerifyOptions) -> VerifyRepor
                     format!("{}: collider physics:approximation must be \"none\", \"convexHull\", or \"boundingCube\"", p.name),
                 );
             }
-            let pts_m: Vec<[f32; 3]> = pts
-                .iter()
-                .map(|v| [v[0] * 0.01, v[1] * 0.01, v[2] * 0.01])
-                .collect();
-            verify_hull_geometry_m(&p.name, &pts_m, inds, opts, &mut diags);
+            verify_hull_geometry(&p.name, pts, inds, 0.01, opts, &mut diags);
             continue;
         }
 

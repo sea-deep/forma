@@ -11,8 +11,8 @@
 use crate::collision::build_colliders;
 use crate::hygiene::{
     aabb_vec3, canon_f32, compute_pivot_offset_zup, merge_parts_zup, normalize_asset_name,
-    shift_mesh_zup, srgb_rgba_to_linear, triangulate_corners_safe, validate_mesh_inputs,
-    zup_to_yup_dir, zup_to_yup_pos,
+    shift_mesh_zup, srgb_rgba_to_linear, srgb_to_linear, triangulate_corners_safe,
+    validate_mesh_inputs, zup_to_yup_dir, zup_to_yup_pos,
 };
 use crate::tangent::{compute_tangents, quant_dir_key, TriCornerInput};
 use crate::{
@@ -81,17 +81,18 @@ pub fn compile_scene(scene: &Scene, cfg: &UeExportConfig) -> Result<CompiledAsse
         let merged = scene.merged_scene_mesh().map_err(|e| e.to_string())?;
         return compile_mesh(&merged, scene.unit, cfg);
     }
-    if inst_count > 0 {
-        let merged = scene.merged_scene_mesh().map_err(|e| e.to_string())?;
-        return compile_mesh(&merged, scene.unit, cfg);
-    }
     let mut parts: Vec<(&str, &Arc<PolyMesh>)> = Vec::with_capacity(names.len());
     for n in &names {
         let m = scene.get_part(n).map_err(|e| e.to_string())?;
         parts.push((n.as_str(), m));
     }
-    let merged = merge_parts_zup(&parts)?;
-    compile_mesh(&merged, scene.unit, cfg)
+    let normalize_parts = inst_count == 0 && parts.len() > 1;
+    let merged = if inst_count == 0 {
+        merge_parts_zup(&parts)?
+    } else {
+        scene.merged_scene_mesh().map_err(|e| e.to_string())?
+    };
+    compile_mesh_with_parts(&merged, scene.unit, cfg, &parts, normalize_parts)
 }
 
 fn material_name(name: &str) -> String {
@@ -105,6 +106,16 @@ pub fn compile_mesh(
     unit: Unit,
     cfg: &UeExportConfig,
 ) -> Result<CompiledAsset, String> {
+    compile_mesh_with_parts(input, unit, cfg, &[], false)
+}
+
+fn compile_mesh_with_parts(
+    input: &PolyMesh,
+    unit: Unit,
+    cfg: &UeExportConfig,
+    parts: &[(&str, &Arc<PolyMesh>)],
+    normalized_parts: bool,
+) -> Result<CompiledAsset, String> {
     validate_mesh_inputs(input)?;
     let mut diags: Vec<Diagnostic> = Vec::new();
     let name = normalize_asset_name(&cfg.asset_name, cfg.name_prefix.as_deref(), cfg.prefix_sm);
@@ -112,7 +123,8 @@ pub fn compile_mesh(
 
     // 1. Outward-winding normalization & strict solid invariant gate
     let mut work = input.clone();
-    if work.ensure_outward_winding() {
+    let flipped_mesh = work.ensure_outward_winding();
+    if flipped_mesh {
         diags.push(Diagnostic {
             level: DiagLevel::Warn,
             code: "INWARD_WINDING".into(),
@@ -183,8 +195,26 @@ pub fn compile_mesh(
     let mut names = BTreeSet::new();
     let mut materials = Vec::with_capacity(source_materials.len());
     for (slot, material) in source_materials.iter().enumerate() {
+        if material
+            .color
+            .iter()
+            .chain(&material.emissive)
+            .chain([
+                &material.metallic,
+                &material.roughness,
+                &material.emissive_strength,
+                &material.transmission,
+                &material.ior,
+            ])
+            .any(|value| !value.is_finite())
+        {
+            return Err(format!(
+                "material '{}' (slot {slot}) has a non-finite parameter",
+                material.name
+            ));
+        }
         if cfg.profile == ExportProfile::Nanite
-            && (material.color[3] < 1.0 || material.transmission > 1e-4)
+            && (material.color[3] < 1.0 || material.transmission > 0.0)
         {
             return Err(format!(
                 "Nanite profile rejects translucent material '{}' (slot {slot}, alpha={:.3}, transmission={:.3})",
@@ -204,6 +234,11 @@ pub fn compile_mesh(
             color: srgb_rgba_to_linear(material.color),
             metallic: canon_f32(material.metallic).clamp(0.0, 1.0),
             roughness: canon_f32(material.roughness).clamp(0.0, 1.0),
+            emissive: material.emissive.map(srgb_to_linear),
+            emissive_strength: material.emissive_strength.max(0.0),
+            transmission: material.transmission.clamp(0.0, 1.0),
+            ior: material.ior.clamp(1.0, 3.0),
+            double_sided: material.double_sided,
         });
     }
     if cfg.profile == ExportProfile::Mobile && materials.len() > 2 {
@@ -230,7 +265,29 @@ pub fn compile_mesh(
     let colliders = build_colliders(&work, &name, unit, &cfg.collision, &mut diags)?;
 
     // 2. Normals + UV0 + non-destructive UV1 on LOD0
-    let lod0_normals = work.compute_corner_normals();
+    // The merged mesh and the scene's flattened instance path both append the
+    // named parts' faces in scene order. Keep their authored corner normals
+    // before projecting normals onto the lower LODs.
+    let mut lod0_normals = Vec::with_capacity(work.faces.len());
+    for (_, part) in parts {
+        let mut normals = part.compute_corner_normals();
+        if flipped_mesh ^ (normalized_parts && part.signed_volume() < 0.0) {
+            for face in &mut normals {
+                face.reverse();
+                for n in face {
+                    *n = -*n;
+                }
+            }
+        }
+        lod0_normals.extend(normals);
+    }
+    if lod0_normals.len() < work.faces.len() {
+        lod0_normals.extend(
+            work.compute_corner_normals()
+                .into_iter()
+                .skip(lod0_normals.len()),
+        );
+    }
     let uv0_faces = extract_or_unwrap_uv0(&work, scale, cfg, &mut diags)?;
     let uv1_faces = if let Some(res) = cfg.lightmap_res {
         Some(generate_uv1(&work, cfg.uv1_hard_angle_deg, res)?)
@@ -277,6 +334,17 @@ pub fn compile_mesh(
     );
     if lod0_prims.is_empty() {
         return Err("mesh produced zero valid primitives".into());
+    }
+    if inv.components > 1 {
+        let geometry: Vec<_> = lod0_prims
+            .iter()
+            .map(|prim| (prim.positions.as_slice(), prim.indices.as_slice()))
+            .collect();
+        let mut topology_diagnostics = Vec::new();
+        crate::verify::check_render_mesh_topology_m(&name, &geometry, &mut topology_diagnostics);
+        if let Some(diagnostic) = topology_diagnostics.into_iter().next() {
+            return Err(format!("[{}] {}", diagnostic.code, diagnostic.message));
+        }
     }
     let lod0_tri_count: usize = lod0_prims.iter().map(|p| p.indices.len() / 3).sum();
 

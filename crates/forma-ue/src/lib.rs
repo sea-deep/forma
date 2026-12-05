@@ -198,6 +198,57 @@ pub struct CompiledMaterial {
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// Linear RGB, before application of the emissive strength.
+    #[serde(default)]
+    pub emissive: [f32; 3],
+    #[serde(default = "unit_emissive_strength")]
+    pub emissive_strength: f32,
+    #[serde(default)]
+    pub transmission: f32,
+    #[serde(default = "default_ior")]
+    pub ior: f32,
+    #[serde(default)]
+    pub double_sided: bool,
+}
+
+fn unit_emissive_strength() -> f32 {
+    1.0
+}
+
+fn default_ior() -> f32 {
+    1.5
+}
+
+impl Default for CompiledMaterial {
+    fn default() -> Self {
+        Self {
+            name: "M_default".into(),
+            color: [1.0; 4],
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: [0.0; 3],
+            emissive_strength: unit_emissive_strength(),
+            transmission: 0.0,
+            ior: default_ior(),
+            double_sided: false,
+        }
+    }
+}
+
+impl CompiledMaterial {
+    fn is_finite(&self) -> bool {
+        self.color
+            .iter()
+            .chain(&self.emissive)
+            .chain([
+                &self.metallic,
+                &self.roughness,
+                &self.emissive_strength,
+                &self.transmission,
+                &self.ior,
+            ])
+            .all(|value| value.is_finite())
+    }
 }
 
 /// Format-agnostic, 100% deterministic intermediate representation (meters, Y-up RH).

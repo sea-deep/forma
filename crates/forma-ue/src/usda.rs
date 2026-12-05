@@ -7,8 +7,12 @@
 //! - Emits `UsdPreviewSurface` with `inputs:opacity` (alpha) and `inputs:diffuseColor`.
 //! - Places name-independent `purpose = "guide"` `UsdPhysics` colliders (`Collision_XX`) outside the LOD variants.
 
+use crate::collision::quickhull_3d;
 use crate::hygiene::{aabb_f32, canon_f32};
-use crate::{AssetEmitter, CompiledAsset, CompiledLod};
+use crate::verify::{verify_hull_geometry, VerifyOptions};
+use crate::{AssetEmitter, CompiledAsset, CompiledCollider, CompiledLod, DiagLevel};
+use forma_core::math::Vec3;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
@@ -40,6 +44,66 @@ fn yup_to_zup_cm(p: [f32; 3]) -> [f32; 3] {
         round_7(-p[2] * 100.0),
         round_7(p[1] * 100.0),
     ]
+}
+
+struct UsdColliderGeometry<'a> {
+    points: Vec<[f32; 3]>,
+    indices: Cow<'a, [u32]>,
+}
+
+/// The USD point type stores centimetres in binary32. An almost coplanar
+/// triangle can tilt when its vertices are rounded into that representation.
+/// Re-hull the serialized points if their original connectivity is invalid.
+fn collider_in_centimetres(col: &CompiledCollider) -> Result<UsdColliderGeometry<'_>, String> {
+    let pts: Vec<_> = col.positions.iter().map(|&p| yup_to_zup_cm(p)).collect();
+    let opts = VerifyOptions {
+        max_hull_verts: usize::MAX,
+        ..VerifyOptions::default()
+    };
+    let valid = |pos: &[[f32; 3]], indices: &[u32], metres_per_unit| {
+        let mut diagnostics = Vec::new();
+        verify_hull_geometry(
+            &col.name,
+            pos,
+            indices,
+            metres_per_unit,
+            &opts,
+            &mut diagnostics,
+        );
+        diagnostics.iter().all(|d| d.level != DiagLevel::Error)
+    };
+    if valid(&pts, &col.indices, 0.01) || !valid(&col.positions, &col.indices, 1.0) {
+        return Ok(UsdColliderGeometry {
+            points: pts,
+            indices: Cow::Borrowed(&col.indices),
+        });
+    }
+    let source: Vec<_> = pts
+        .iter()
+        .map(|p| Vec3::from_array(p.map(f64::from)))
+        .collect();
+    let (vertices, triangles) = quickhull_3d(&source).ok_or_else(|| {
+        format!(
+            "{}: could not rebuild convex hull in USD centimetres",
+            col.name
+        )
+    })?;
+    let points: Vec<_> = vertices.into_iter().map(Vec3::to_f32_array).collect();
+    let indices: Vec<_> = triangles
+        .into_iter()
+        .flatten()
+        .map(|index| index as u32)
+        .collect();
+    if !valid(&points, &indices, 0.01) {
+        return Err(format!(
+            "{}: rebuilt USD hull failed convexity validation",
+            col.name
+        ));
+    }
+    Ok(UsdColliderGeometry {
+        points,
+        indices: Cow::Owned(indices),
+    })
 }
 
 #[inline]
@@ -243,6 +307,13 @@ fn emit_lod_mesh(
             "{indent}    uniform token subsetFamily:materialBind:familyType = \"partition\"\n"
         ));
     }
+    if lod
+        .primitives
+        .iter()
+        .any(|prim| asset.materials[usize::from(prim.mat_id)].double_sided)
+    {
+        buf.push_str(&format!("{indent}    uniform bool doubleSided = true\n"));
+    }
     buf.push_str(&format!("{indent}    float3[] extent = "));
     push_vec3_list(buf, &[bmin, bmax]);
     buf.push('\n');
@@ -325,10 +396,7 @@ fn validate_usda_asset(asset: &CompiledAsset) -> Result<(), String> {
         return Err("CompiledAsset has no materials".into());
     }
     for (mi, m) in asset.materials.iter().enumerate() {
-        if m.color.iter().any(|c| !c.is_finite())
-            || !m.metallic.is_finite()
-            || !m.roughness.is_finite()
-        {
+        if !m.is_finite() {
             return Err(format!(
                 "USDA material {mi} ({}) has non-finite parameter",
                 m.name
@@ -462,7 +530,9 @@ pub fn emit_usda_string(asset: &CompiledAsset) -> Result<String, String> {
         let r = m.color[0].clamp(0.0, 1.0);
         let g = m.color[1].clamp(0.0, 1.0);
         let b = m.color[2].clamp(0.0, 1.0);
-        let a = m.color[3].clamp(0.0, 1.0);
+        let alpha = m.color[3].clamp(0.0, 1.0);
+        let transmission = m.transmission.clamp(0.0, 1.0);
+        let opacity = alpha * (1.0 - transmission);
         let metallic = m.metallic.clamp(0.0, 1.0);
         let roughness = m.roughness.clamp(0.0, 1.0);
         buf.push_str(&format!(
@@ -478,8 +548,38 @@ pub fn emit_usda_string(asset: &CompiledAsset) -> Result<String, String> {
         buf.push_str("\n                float inputs:roughness = ");
         push_f32(&mut buf, roughness);
         buf.push_str("\n                float inputs:opacity = ");
-        push_f32(&mut buf, a);
-        buf.push_str("\n                token outputs:surface\n            }\n        }\n");
+        push_f32(&mut buf, opacity);
+        let ior = m.ior.clamp(1.0, 3.0);
+        if ior != 1.5 {
+            buf.push_str("\n                float inputs:ior = ");
+            push_f32(&mut buf, ior);
+        }
+        let emissive = m
+            .emissive
+            .map(|v| v.clamp(0.0, 1.0) * m.emissive_strength.max(0.0));
+        if emissive.iter().any(|&v| v > 0.0) {
+            buf.push_str("\n                color3f inputs:emissiveColor = (");
+            push_f32(&mut buf, emissive[0]);
+            buf.push_str(", ");
+            push_f32(&mut buf, emissive[1]);
+            buf.push_str(", ");
+            push_f32(&mut buf, emissive[2]);
+            buf.push(')');
+        }
+        buf.push_str("\n                token outputs:surface\n            }\n");
+        if transmission > 0.0 {
+            // UsdPreviewSurface can approximate optical transmission via opacity.
+            // Retain the inputs for consumers that can reconstruct the original material.
+            buf.push_str("            custom float forma:transmission = ");
+            push_f32(&mut buf, transmission);
+            buf.push_str("\n            custom float forma:alpha = ");
+            push_f32(&mut buf, alpha);
+            buf.push('\n');
+        }
+        if m.double_sided {
+            buf.push_str("            custom bool forma:doubleSided = true\n");
+        }
+        buf.push_str("        }\n");
         mat_prims.push(mname);
     }
     buf.push_str("    }\n\n");
@@ -509,9 +609,12 @@ pub fn emit_usda_string(asset: &CompiledAsset) -> Result<String, String> {
     // Name-independent OpenUSD Physics collision prims outside VariantSet
     for (ci, col) in asset.colliders.iter().enumerate() {
         let cname = unique_sibling(&format!("Collision_{ci:02}"));
-        let pts_cm: Vec<[f32; 3]> = col.positions.iter().map(|&p| yup_to_zup_cm(p)).collect();
+        let UsdColliderGeometry {
+            points: pts_cm,
+            indices,
+        } = collider_in_centimetres(col)?;
         let (bmin, bmax) = aabb_f32(&pts_cm);
-        let fc: Vec<u32> = vec![3; col.indices.len() / 3];
+        let fc: Vec<u32> = vec![3; indices.len() / 3];
 
         buf.push_str(&format!(
             "    def Mesh \"{cname}\" (\n        prepend apiSchemas = [\"PhysicsCollisionAPI\", \"PhysicsMeshCollisionAPI\"]\n    )\n    {{\n"
@@ -528,7 +631,7 @@ pub fn emit_usda_string(asset: &CompiledAsset) -> Result<String, String> {
         push_int_list(&mut buf, &fc);
         buf.push('\n');
         buf.push_str("        int[] faceVertexIndices = ");
-        push_int_list(&mut buf, &col.indices);
+        push_int_list(&mut buf, &indices);
         buf.push('\n');
         buf.push_str("        point3f[] points = ");
         push_vec3_list(&mut buf, &pts_cm);

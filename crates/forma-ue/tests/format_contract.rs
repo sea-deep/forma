@@ -180,6 +180,7 @@ fn make_sample_asset(
             color: [0.3, 0.5, 0.7, alpha],
             metallic: 0.1,
             roughness: 0.4,
+            ..Default::default()
         }],
         lods,
         colliders: vec![CompiledCollider {
@@ -593,12 +594,14 @@ fn emitted_usda_passes_system_usdchecker_when_installed() {
                 color: [0.55, 0.65, 0.78, 1.0],
                 metallic: 0.9,
                 roughness: 0.25,
+                ..Default::default()
             },
             CompiledMaterial {
                 name: "M_Glass".into(),
                 color: [0.7, 0.85, 0.95, 0.35],
                 metallic: 0.0,
                 roughness: 0.1,
+                ..Default::default()
             },
         ],
         lods: vec![

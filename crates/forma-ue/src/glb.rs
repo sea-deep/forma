@@ -8,6 +8,8 @@
 
 use crate::hygiene::{aabb_f32, canon_f32};
 use crate::{AssetEmitter, CompiledAsset, CompiledSocket};
+use serde_json::json;
+use std::collections::BTreeSet;
 use std::io::Write;
 
 pub struct GlbEmitter {
@@ -225,10 +227,7 @@ pub fn emit_glb_bytes(
         return Err("CompiledAsset has no materials".into());
     }
     for (mi, m) in asset.materials.iter().enumerate() {
-        if m.color.iter().any(|c| !c.is_finite())
-            || !m.metallic.is_finite()
-            || !m.roughness.is_finite()
-        {
+        if !m.is_finite() {
             return Err(format!(
                 "GLB material {mi} ({}) has non-finite parameter",
                 m.name
@@ -471,31 +470,63 @@ pub fn emit_glb_bytes(
     }
 
     // Full canonical LOD0 material slot list (alphaMode: "BLEND" when alpha < 1.0)
+    let mut used_extensions = BTreeSet::new();
     let mats_json: Vec<String> = asset
         .materials
         .iter()
         .map(|m| {
-            let r = canon_f32(m.color[0].clamp(0.0, 1.0));
-            let g = canon_f32(m.color[1].clamp(0.0, 1.0));
-            let b = canon_f32(m.color[2].clamp(0.0, 1.0));
-            let a = canon_f32(m.color[3].clamp(0.0, 1.0));
-            let metallic = canon_f32(m.metallic.clamp(0.0, 1.0));
-            let roughness = canon_f32(m.roughness.clamp(0.0, 1.0));
-            let alpha_mode = if a < 1.0 {
-                r#","alphaMode":"BLEND""#
-            } else {
-                ""
-            };
-            format!(
-                r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},{a}],"metallicFactor":{metallic},"roughnessFactor":{roughness}}}{alpha_mode}}}"#,
-                json_escape(&m.name),
-            )
+            let color = m.color.map(|value| canon_f32(value.clamp(0.0, 1.0)));
+            let mut mat = json!({
+                "name": m.name,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": color,
+                    "metallicFactor": m.metallic.clamp(0.0, 1.0),
+                    "roughnessFactor": m.roughness.clamp(0.0, 1.0),
+                }
+            });
+            if color[3] < 1.0 {
+                mat["alphaMode"] = json!("BLEND");
+            }
+            if m.double_sided {
+                mat["doubleSided"] = json!(true);
+            }
+            let mut extensions = serde_json::Map::new();
+            let emissive = m.emissive.map(|value| value.clamp(0.0, 1.0));
+            if m.emissive_strength > 0.0 && emissive.iter().any(|value| *value > 0.0) {
+                mat["emissiveFactor"] = json!(emissive);
+                if m.emissive_strength != 1.0 {
+                    extensions.insert(
+                        "KHR_materials_emissive_strength".to_owned(),
+                        json!({"emissiveStrength": m.emissive_strength}),
+                    );
+                }
+            }
+            if m.transmission > 0.0 {
+                extensions.insert(
+                    "KHR_materials_transmission".to_owned(),
+                    json!({"transmissionFactor": m.transmission.min(1.0)}),
+                );
+            }
+            let ior = m.ior.clamp(1.0, 3.0);
+            if ior != 1.5 {
+                extensions.insert("KHR_materials_ior".to_owned(), json!({"ior": ior}));
+            }
+            if !extensions.is_empty() {
+                used_extensions.extend(extensions.keys().cloned());
+                mat["extensions"] = json!(extensions);
+            }
+            mat.to_string()
         })
         .collect();
+    let extensions_json = if used_extensions.is_empty() {
+        String::new()
+    } else {
+        format!(",\"extensionsUsed\":{}", json!(used_extensions))
+    };
 
     pad4_bin(&mut bin);
     let mut json_bytes = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"forma-ue {}"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"nodes":[{}],"meshes":[{}],"materials":[{}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+        r#"{{"asset":{{"version":"2.0","generator":"forma-ue {}"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"nodes":[{}],"meshes":[{}],"materials":[{}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]{extensions_json}}}"#,
         env!("CARGO_PKG_VERSION"),
         scene_nodes.join(","),
         nodes_json.join(","),

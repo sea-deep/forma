@@ -35,7 +35,7 @@ target/release/forma-ue export arch.forma --out SM_Arch.glb --collision decomp -
 target/release/forma-ue --mcp
 ```
 
-`--collision decomp` uses a voxel-guided, V-HACD-style plane search with convex hulls built from clipped triangles. `--sockets` accepts comma-separated Forma face tags. Interchange strips the `SOCKET_` prefix on GLB import. USDA sockets are spatial Xform markers for conversion after import. `--vertex-masks` writes linear RGBA channels for cavity, edge wear, height, and blend. USD also writes the corresponding named primvars.
+`--collision decomp` uses a voxel-guided, V-HACD-style plane search with convex hulls built from clipped triangles. `--sockets` accepts comma-separated Forma face tags. Interchange strips the `SOCKET_` prefix on GLB import. USDA sockets are spatial Xform markers for conversion after import. Their local axes match the Z-up kit manifest, with local +Z pointing along the tagged surface normal. `--vertex-masks` writes linear RGBA channels for cavity, edge wear, height, and blend. USD also writes the corresponding named primvars. General-purpose glTF viewers may tint materials because they interpret `COLOR_0` as a base-color multiplier.
 
 The MCP server advertises `ue_profiles`, `ue_export`, and `ue_verify`. Supply exactly one of `code` or `file` to `ue_export`, along with `out`, `usd`, or both. `ue_profiles` returns the available export options and import settings.
 

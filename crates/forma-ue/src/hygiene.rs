@@ -415,6 +415,34 @@ pub(crate) fn triangulate_corners_safe(mesh: &PolyMesh, fi: usize) -> Vec<[usize
     mesh.triangulate_face_corners(fi)
 }
 
+#[inline]
+pub(crate) fn socket_yup_to_zup(q_xyzw: [f32; 4]) -> [f32; 4] {
+    // Apply the world basis change on the left. Socket-local +Z stays the
+    // attachment normal in both the manifest and the USD marker.
+    let len = ((q_xyzw[0] as f64).powi(2)
+        + (q_xyzw[1] as f64).powi(2)
+        + (q_xyzw[2] as f64).powi(2)
+        + (q_xyzw[3] as f64).powi(2))
+    .sqrt();
+    let [x, y, z, w] = if len > 1e-12 && len.is_finite() {
+        [
+            q_xyzw[0] as f64 / len,
+            q_xyzw[1] as f64 / len,
+            q_xyzw[2] as f64 / len,
+            q_xyzw[3] as f64 / len,
+        ]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    [
+        canon_f32((s * (w + x)) as f32),
+        canon_f32((s * (y - z)) as f32),
+        canon_f32((s * (y + z)) as f32),
+        canon_f32((s * (w - x)) as f32),
+    ]
+}
+
 /// Extract semantic `SOCKET_<MeshName>_<Tag>` transforms (meters, Y-up RH) from `Face.tags`.
 pub fn extract_sockets(
     mesh: &PolyMesh,

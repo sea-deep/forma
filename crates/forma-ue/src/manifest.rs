@@ -1,4 +1,5 @@
 // Manifest space is Z-up centimetres, matching the authored USD files.
+use crate::hygiene::socket_yup_to_zup;
 use crate::{AssetFile, CompiledAsset, Diagnostic, ExportProfile, PivotMode};
 use serde::Serialize;
 use std::path::Path;
@@ -244,11 +245,10 @@ impl ManifestAsset {
                 .iter()
                 .map(|socket| {
                     let [x, y, z] = socket.translation;
-                    let [qx, qy, qz, qw] = socket.rotation_xyzw;
                     ManifestSocket {
                         name: socket.name.clone(),
                         translation_cm: [x, -z, y].map(|value| f64::from(value) * 100.0),
-                        rotation_xyzw: [qx, -qz, qy, qw],
+                        rotation_xyzw: socket_yup_to_zup(socket.rotation_xyzw),
                     }
                 })
                 .collect(),

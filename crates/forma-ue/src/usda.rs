@@ -9,7 +9,7 @@
 //!   `SOCKET_` Xforms outside `variantSet "LOD"`.
 
 use crate::collision::quickhull_3d;
-use crate::hygiene::{aabb_f32, canon_f32};
+use crate::hygiene::{aabb_f32, canon_f32, socket_yup_to_zup};
 use crate::verify::{verify_hull_geometry, VerifyOptions};
 use crate::{
     AssetEmitter, CompiledAsset, CompiledCollider, CompiledLod, CompiledSocket, DiagLevel,
@@ -122,34 +122,6 @@ fn yup_to_zup_dir(n: [f32; 3]) -> [f32; 3] {
     } else {
         [0.0, 0.0, 1.0]
     }
-}
-
-#[inline]
-fn yup_to_zup_quat_wxyz(q_xyzw: [f32; 4]) -> [f32; 4] {
-    // Left-multiply by +90 deg X rotation q_C = (cos45, sin45, 0, 0) so socket local axes
-    // (including +Z normal) map via (x, y, z) -> (x, -z, y) into Z-up world space.
-    let len = ((q_xyzw[0] as f64).powi(2)
-        + (q_xyzw[1] as f64).powi(2)
-        + (q_xyzw[2] as f64).powi(2)
-        + (q_xyzw[3] as f64).powi(2))
-    .sqrt();
-    let [x, y, z, w] = if len > 1e-12 && len.is_finite() {
-        [
-            q_xyzw[0] as f64 / len,
-            q_xyzw[1] as f64 / len,
-            q_xyzw[2] as f64 / len,
-            q_xyzw[3] as f64 / len,
-        ]
-    } else {
-        [0.0, 0.0, 0.0, 1.0]
-    };
-    let s = std::f64::consts::FRAC_1_SQRT_2;
-    [
-        canon_f32((s * (w - x)) as f32),
-        canon_f32((s * (w + x)) as f32),
-        canon_f32((s * (y - z)) as f32),
-        canon_f32((s * (y + z)) as f32),
-    ]
 }
 
 #[inline]
@@ -278,7 +250,7 @@ fn emit_tier2_socket_xforms(
 ) {
     for s in sockets {
         let t = yup_to_zup_cm(s.translation);
-        let q = yup_to_zup_quat_wxyz(s.rotation_xyzw);
+        let [x, y, z, w] = socket_yup_to_zup(s.rotation_xyzw);
         let sname = unique_sibling(&s.name);
         buf.push_str(&format!("    def Xform \"{sname}\"\n    {{\n"));
         buf.push_str("        double3 xformOp:translate = (");
@@ -288,13 +260,13 @@ fn emit_tier2_socket_xforms(
         buf.push_str(", ");
         push_f32(buf, t[2]);
         buf.push_str(")\n        quatf xformOp:orient = (");
-        push_f32(buf, q[0]);
+        push_f32(buf, w);
         buf.push_str(", ");
-        push_f32(buf, q[1]);
+        push_f32(buf, x);
         buf.push_str(", ");
-        push_f32(buf, q[2]);
+        push_f32(buf, y);
         buf.push_str(", ");
-        push_f32(buf, q[3]);
+        push_f32(buf, z);
         buf.push_str(")\n        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\"]\n    }\n\n");
     }
 }

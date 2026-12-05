@@ -1,12 +1,14 @@
 use forma_core::Scene;
 use forma_lang::{eval_script, Dialect};
-use forma_ue::compile::compile_scene;
+use forma_ue::compile::{compile_mesh, compile_scene};
 use forma_ue::manifest::{KitManifest, ManifestAsset};
+use forma_ue::mcp::run_mcp_stdio;
 use forma_ue::verify::VerifyOptions;
 use forma_ue::{
     prepare_asset, publish_files, verify_file_with_options, AssetFile, CollisionMode,
     CompiledAsset, ExportProfile, PivotMode, UeExportConfig, UvMode,
 };
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -16,11 +18,14 @@ fn print_help() {
 
 Usage:
   forma-ue export [script.forma] --out <file.glb|file.usda> [options]
+  forma-ue export [script.forma] --split-parts --out-dir <dir> [options]
   forma-ue verify <file.glb|file.usda> [options]
+  forma-ue --mcp
 
 Export options:
   --usd <file.usda>                  Write an additional USDA, or export only USDA
   --split-lods                       Write individual GLBs and a kit manifest
+  --split-parts --format glb|usda   Export each part as its own asset (default glb)
   --manifest <file.json>             Write a forma-ue.kit.v1 sidecar
   --profile classic|nanite|mobile   Default classic
   --pivot bottom-center|corner|origin
@@ -32,12 +37,15 @@ Export options:
   --lightmap-res 64|128|256|512      Enable or set the lightmap resolution
   --lightmap-uv1                     Enable the standard lightmap resolution
   --lods <ratios>                    Comma-separated ratios in (0, 1]
-  --collision auto|box|hull|none
+  --collision auto|box|hull|none|decomp
   --max-hulls <count>                Default 32, or 8 for mobile
   --max-hull-verts <count>           Default 16
+  --sockets <tags>                   Comma-separated semantic face tags
+  --vertex-masks                     Include linear RGBA vertex masks
 
 Export and verify options:
   --strict                           Treat studio policy warnings as errors
+  --grid-cm 10|50|100                 Check horizontal grid alignment
   --max-materials <count>            Set the material slot warning threshold
   --json                             Report results as JSON
 
@@ -54,8 +62,11 @@ struct ExportArgs {
     out: Option<PathBuf>,
     usd: Option<PathBuf>,
     manifest: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
     name: Option<String>,
+    format: String,
     split_lods: bool,
+    split_parts: bool,
     json: bool,
 }
 
@@ -70,6 +81,15 @@ fn positive<T: std::str::FromStr + PartialOrd + Default>(
         return Err(format!("{flag} requires a positive number"));
     }
     Ok(number)
+}
+
+fn grid(text: &str) -> Result<f32, String> {
+    match text {
+        "10" => Ok(10.0),
+        "50" => Ok(50.0),
+        "100" => Ok(100.0),
+        _ => Err("--grid-cm requires 10, 50, or 100".into()),
+    }
 }
 
 fn set_path(slot: &mut Option<PathBuf>, value: &str, option: &str) -> Result<(), String> {
@@ -105,8 +125,11 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
         out: None,
         usd: None,
         manifest: None,
+        out_dir: None,
         name: None,
+        format: "glb".into(),
         split_lods: false,
+        split_parts: false,
         json: false,
     };
     ea.cfg.uv_mode = UvMode::BoxProj;
@@ -120,6 +143,14 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
             "--out" | "-o" => set_path(&mut ea.out, value()?, "--out")?,
             "--usd" => set_path(&mut ea.usd, value()?, "--usd")?,
             "--manifest" => set_path(&mut ea.manifest, value()?, "--manifest")?,
+            "--out-dir" => set_path(&mut ea.out_dir, value()?, "--out-dir")?,
+            "--format" => {
+                ea.format = value()?.to_ascii_lowercase();
+                if !matches!(ea.format.as_str(), "glb" | "usda") {
+                    return Err("--format requires glb or usda".into());
+                }
+            }
+            "--split-parts" => ea.split_parts = true,
             "--name" => ea.name = Some(value()?.to_owned()),
             "--prefix" => {
                 let prefix = value()?;
@@ -171,7 +202,16 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
             "--split-lods" | "--lod-split" => ea.split_lods = true,
             "--scene" => ea.cfg.merge_scene = true,
             "--last-part" => ea.cfg.merge_scene = false,
+            "--sockets" => {
+                ea.cfg.socket_tags = value()?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
             "--collision" => ea.cfg.collision.mode = CollisionMode::parse(value()?)?,
+            "--decompose" => ea.cfg.collision.mode = CollisionMode::Decomp,
             "--no-collision" => ea.cfg.collision.mode = CollisionMode::None,
             "--max-hulls" => ea.cfg.collision.max_hulls = positive(value()?, flag)?,
             "--max-hull-verts" => {
@@ -181,6 +221,8 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
                 }
                 ea.cfg.collision.max_hull_verts = limit;
             }
+            "--vertex-masks" => ea.cfg.vertex_masks = true,
+            "--grid-cm" => ea.verify.grid_cm = Some(grid(value()?)?),
             "--max-materials" => ea.verify.max_materials = positive(value()?, flag)?,
             "--strict" => ea.verify.strict = true,
             "--json" => ea.json = true,
@@ -193,8 +235,19 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
     ea.verify.max_hulls = ea.cfg.collision.max_hulls;
     ea.verify.max_hull_verts = ea.cfg.collision.max_hull_verts;
     ea.script = ea.script.filter(|p| p != Path::new("-"));
-    if ea.out.is_none() && ea.usd.is_none() {
+    if ea.split_parts {
+        if ea.out_dir.is_none()
+            || ea.out.is_some()
+            || ea.usd.is_some()
+            || ea.name.is_some()
+            || !ea.cfg.merge_scene
+        {
+            return Err("--split-parts requires --out-dir and per-part names".into());
+        }
+    } else if ea.out.is_none() && ea.usd.is_none() {
         return Err("missing required --out <file.glb|file.usda> or --usd <file.usda>".into());
+    } else if ea.out_dir.is_some() {
+        return Err("--out-dir requires --split-parts".into());
     }
     if ea.usd.as_deref().is_some_and(|p| {
         !p.extension()
@@ -203,12 +256,15 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
     }) {
         return Err("--usd requires an ASCII .usda or .usd path".into());
     }
-    let has_glb = ea
-        .out
-        .as_deref()
-        .and_then(Path::extension)
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"));
+    let has_glb = if ea.split_parts {
+        ea.format == "glb"
+    } else {
+        ea.out
+            .as_deref()
+            .and_then(Path::extension)
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
+    };
     if ea.split_lods && !has_glb {
         return Err("--split-lods requires GLB output".into());
     }
@@ -260,6 +316,7 @@ fn collect_asset(
             eprintln!("[{:?} {}] {}", d.level, d.code, d.message);
         }
     }
+    manifest.recommended_interchange.import_sockets |= !entry.sockets.is_empty();
     manifest.parts.push(entry);
     files.extend(asset_files);
     Ok(())
@@ -268,11 +325,14 @@ fn collect_asset(
 fn cmd_export(args: &[String]) -> Result<(), String> {
     let mut ea = parse_export_args(args)?;
     let scene = read_scene(ea.script.as_deref())?;
+    let split_dir = ea.out_dir.as_deref();
     let primary = ea.out.as_ref().or(ea.usd.as_ref());
     let manifest_path = ea.manifest.clone().or_else(|| {
-        primary
-            .filter(|_| ea.split_lods)
-            .map(|path| path.with_extension("kit.json"))
+        split_dir.map(|dir| dir.join("manifest.json")).or_else(|| {
+            ea.split_lods
+                .then(|| primary.map(|path| path.with_extension("kit.json")))
+                .flatten()
+        })
     });
     let base = manifest_path
         .as_deref()
@@ -285,22 +345,41 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
         ea.verify.require_collision,
     );
     let mut files = Vec::new();
-    let paths: Vec<_> = ea.out.iter().chain(ea.usd.iter()).cloned().collect();
-    let path = paths.first().ok_or("missing output path")?;
-    ea.cfg.asset_name = ea.name.clone().unwrap_or_else(|| {
-        path.file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or("FormaAsset")
-            .to_owned()
-    });
-    let asset = compile_scene(&scene, &ea.cfg)?;
-    let part = if ea.cfg.merge_scene && scene.part_names().len() > 1 {
-        asset.name.clone()
+    if let Some(dir) = split_dir {
+        let mut used = BTreeSet::new();
+        for name in scene.part_names() {
+            let mesh = scene.get_part(&name).map_err(|e| e.to_string())?;
+            ea.cfg.asset_name.clone_from(&name);
+            let mut asset = compile_mesh(mesh, scene.unit, &ea.cfg)?;
+            let mut suffix = 1;
+            while !used.insert(asset.name.to_ascii_lowercase()) {
+                ea.cfg.asset_name = format!("{name}_{suffix:02}");
+                asset = compile_mesh(mesh, scene.unit, &ea.cfg)?;
+                suffix += 1;
+            }
+            let path = dir.join(format!("{}.{}", asset.name, ea.format));
+            collect_asset(&asset, &[path], &ea, base, name, &mut manifest, &mut files)?;
+        }
     } else {
-        scene.last_part_name().unwrap_or(&asset.name).to_owned()
-    };
-    collect_asset(&asset, &paths, &ea, base, part, &mut manifest, &mut files)?;
-
+        let paths: Vec<_> = ea.out.iter().chain(ea.usd.iter()).cloned().collect();
+        let path = paths.first().ok_or("missing output path")?;
+        ea.cfg.asset_name = ea.name.clone().unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("FormaAsset")
+                .to_owned()
+        });
+        let asset = compile_scene(&scene, &ea.cfg)?;
+        let part = if ea.cfg.merge_scene && scene.part_names().len() > 1 {
+            asset.name.clone()
+        } else {
+            scene.last_part_name().unwrap_or(&asset.name).to_owned()
+        };
+        collect_asset(&asset, &paths, &ea, base, part, &mut manifest, &mut files)?;
+    }
+    if manifest.parts.is_empty() {
+        return Err("scene has no parts to export".into());
+    }
     let mut json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     json.push(b'\n');
     if let Some(path) = manifest_path {
@@ -347,6 +426,7 @@ fn cmd_verify(args: &[String]) -> Result<bool, String> {
             "--max-hulls" => hull_budget = Some(positive(value()?, flag)?),
             "--max-hull-verts" => options.max_hull_verts = positive(value()?, flag)?,
             "--max-materials" => material_budget = Some(positive(value()?, flag)?),
+            "--grid-cm" => options.grid_cm = Some(grid(value()?)?),
             "--json" => json = true,
             flag if flag.starts_with('-') => return Err(format!("unknown flag '{flag}'")),
             filename => set_path(&mut path, filename, "asset path")?,
@@ -397,6 +477,7 @@ fn main() {
             print_help();
             return;
         }
+        Some("--mcp") if argv.len() == 1 => run_mcp_stdio().map(|()| true),
         Some("export") => cmd_export(&argv[1..]).map(|()| true),
         Some("verify") => cmd_verify(&argv[1..]),
         Some(cmd) => Err(format!("unknown command '{cmd}'")),

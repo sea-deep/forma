@@ -1,4 +1,5 @@
 // Manifest space is Z-up centimetres, matching the authored USD files.
+use crate::hygiene::socket_yup_to_zup;
 use crate::{AssetFile, CompiledAsset, Diagnostic, ExportProfile, PivotMode};
 use serde::Serialize;
 use std::path::Path;
@@ -113,6 +114,7 @@ pub struct InterchangeSettings {
     pub src_lightmap_index: u8,
     pub dst_lightmap_index: u8,
     pub interpret_lods: bool,
+    pub import_sockets: bool,
     pub build_nanite: bool,
 }
 
@@ -124,6 +126,7 @@ pub fn interchange_settings(profile: ExportProfile, collision: bool) -> Intercha
         src_lightmap_index: 0,
         dst_lightmap_index: 1,
         interpret_lods: profile != ExportProfile::Nanite,
+        import_sockets: false,
         build_nanite: profile == ExportProfile::Nanite,
     }
 }
@@ -153,8 +156,16 @@ pub struct ManifestAsset {
     pub files: Vec<ManifestFile>,
     pub materials: Vec<String>,
     pub colliders: usize,
+    pub sockets: Vec<ManifestSocket>,
     pub diagnostics: Vec<Diagnostic>,
     pub verify_ok: bool,
+}
+
+#[derive(Serialize)]
+pub struct ManifestSocket {
+    pub name: String,
+    pub translation_cm: [f64; 3],
+    pub rotation_xyzw: [f32; 4],
 }
 
 #[derive(Serialize)]
@@ -229,6 +240,18 @@ impl ManifestAsset {
             files,
             materials: asset.materials.iter().map(|m| m.name.clone()).collect(),
             colliders: asset.colliders.len(),
+            sockets: asset
+                .sockets
+                .iter()
+                .map(|socket| {
+                    let [x, y, z] = socket.translation;
+                    ManifestSocket {
+                        name: socket.name.clone(),
+                        translation_cm: [x, -z, y].map(|value| f64::from(value) * 100.0),
+                        rotation_xyzw: socket_yup_to_zup(socket.rotation_xyzw),
+                    }
+                })
+                .collect(),
             diagnostics: asset.diagnostics.clone(),
             verify_ok: true,
         })

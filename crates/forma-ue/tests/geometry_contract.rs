@@ -193,7 +193,7 @@ fn lightmap_uv1_survives_many_charts_core_clamp_at_r64() {
         aabbs.len()
     );
 
-    let glb = emit_glb_bytes(&asset, 0, false).unwrap();
+    let glb = emit_glb_bytes(&asset, 0, false, false).unwrap();
     let mut opts = VerifyOptions::for_profile(ExportProfile::Mobile);
     opts.require_collision = false;
     let rep = verify_glb_with_options(&glb, &opts);
@@ -238,7 +238,7 @@ fn lod_chain_has_nonoverlapping_lightmaps_on_curved_and_multi_mat_meshes() {
         );
 
         for lod in &asset.lods {
-            let glb = emit_glb_bytes(&asset, lod.level, lod.level == 0).unwrap();
+            let glb = emit_glb_bytes(&asset, lod.level, lod.level == 0, lod.level == 0).unwrap();
             let mut opts = VerifyOptions::for_profile(profile);
             opts.require_collision = lod.level == 0;
             let rep = verify_glb_with_options(&glb, &opts);
@@ -278,7 +278,7 @@ col = cyl(0.5, 2.0, z0=0, segs=32) | bevel(top, 0.05, segs=2)"#,
     let col_asset = compile_scene(&s_cyl, &cfg).unwrap();
     assert!(col_asset.lods.len() >= 2);
     for lod in &col_asset.lods {
-        let glb = emit_glb_bytes(&col_asset, lod.level, lod.level == 0).unwrap();
+        let glb = emit_glb_bytes(&col_asset, lod.level, lod.level == 0, false).unwrap();
         let mut opts = VerifyOptions::for_profile(ExportProfile::Classic);
         opts.require_collision = lod.level == 0;
         let rep = verify_glb_with_options(&glb, &opts);
@@ -642,7 +642,7 @@ fn material_srgb_converted_to_linear_in_ir_glb_and_usda() {
     assert!((lin[2] - srgb_to_linear(0.8)).abs() < 1e-6);
     assert!((lin[3] - 0.65).abs() < 1e-6, "alpha must remain linear");
 
-    let glb = emit_glb_bytes(&asset, 0, true).unwrap();
+    let glb = emit_glb_bytes(&asset, 0, true, true).unwrap();
     let rep = verify_glb_with_options(&glb, &VerifyOptions::for_profile(ExportProfile::Classic));
     assert!(rep.ok, "GLB failed: {:?}", rep.diagnostics);
 
@@ -804,4 +804,38 @@ fn scene_merge_default_per_part_winding_and_collision_modes() {
     none_col_cfg.collision.mode = CollisionMode::None;
     let a_none = compile_mesh(&cyl_mesh, Unit::Meter, &none_col_cfg).unwrap();
     assert!(a_none.colliders.is_empty());
+}
+
+#[test]
+fn tier2_sockets_with_corner_pivot_and_vertex_masks_preserved() {
+    let mut b = make_box(2.0, 2.0, 1.0, 0);
+    for v in &mut b.verts {
+        v.x += 5.0;
+        v.y += 5.0;
+        v.z += 5.0;
+    }
+    let mut cfg = UeExportConfig::for_profile("Crate", ExportProfile::Classic);
+    cfg.pivot = PivotMode::Corner;
+    cfg.socket_tags = vec!["top".into()];
+    cfg.vertex_masks = true;
+    let asset = compile_mesh(&b, Unit::Meter, &cfg).unwrap();
+    assert_eq!(asset.sockets.len(), 1);
+    // Corner pivot places Z-up min at (0,0,0) -> top center in Z-up is (1, 1, 1) -> Y-up (1, 1, -1)
+    let t = asset.sockets[0].translation;
+    assert!((t[0] - 1.0).abs() < 1e-4 && (t[1] - 1.0).abs() < 1e-4 && (t[2] + 1.0).abs() < 1e-4);
+    let primitive = &asset.lods[0].primitives[0];
+    let colors = primitive.colors.as_ref().unwrap();
+    for (position, &[cavity, wear, height, blend]) in primitive.positions.iter().zip(colors) {
+        assert_eq!(cavity, 0);
+        assert!(wear > 0);
+        assert_eq!(height, if position[1] == 0.0 { 0 } else { 255 });
+        assert_eq!(
+            blend, colors[0][3],
+            "blend is constant within one component"
+        );
+    }
+    let usd = forma_ue::usda::emit_usda_string(&asset).unwrap();
+    for name in ["ao", "edgeWear", "height", "blend"] {
+        assert!(usd.contains(&format!("primvars:{name}")));
+    }
 }

@@ -5,14 +5,15 @@
 //!   2. UV0 extract + non-destructive UV1 LSCM clone (with texel-grid snap & margin padding)
 //!   3. Concave-safe triangulation (reflex-aware quads + ear-clipping n-gons)
 //!   4. Pure-Rust MikkTSpace TANGENT grouped strictly WITHOUT UV1
+//!   5. Procedural COLOR_0 RGBA8 vertex masks
 //!   6. Quantized-key vertex welding -> CompiledPrimitive sorted by mat_id
 //!   7. QEM LODs with UV0 transfer and freshly packed lightmap charts
 
 use crate::collision::build_colliders;
 use crate::hygiene::{
-    aabb_vec3, canon_f32, compute_pivot_offset_zup, merge_parts_zup, normalize_asset_name,
-    shift_mesh_zup, srgb_rgba_to_linear, srgb_to_linear, triangulate_corners_safe,
-    validate_mesh_inputs, zup_to_yup_dir, zup_to_yup_pos,
+    aabb_vec3, canon_f32, compute_pivot_offset_zup, compute_vertex_masks, extract_sockets,
+    merge_parts_zup, normalize_asset_name, shift_mesh_zup, srgb_rgba_to_linear, srgb_to_linear,
+    triangulate_corners_safe, validate_mesh_inputs, zup_to_yup_dir, zup_to_yup_pos,
 };
 use crate::tangent::{compute_tangents, quant_dir_key, TriCornerInput};
 use crate::{
@@ -37,6 +38,7 @@ struct VertexDedupKey {
     uv1: [u32; 2],
     tan: [i32; 3],
     tan_sign: u8,
+    color: [u8; 4],
 }
 
 #[derive(Clone)]
@@ -46,6 +48,7 @@ struct TriCorner {
     norm: [f32; 3],
     uv0: [f32; 2],
     uv1: [f32; 2],
+    color: [u8; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -261,6 +264,9 @@ fn compile_mesh_with_parts(
         });
     }
 
+    // Tier 2: Semantic sockets before decimation
+    let sockets = extract_sockets(&work, &name, &cfg.socket_tags, unit);
+
     // Build colliders on LOD0 Z-up geometry
     let colliders = build_colliders(&work, &name, unit, &cfg.collision, &mut diags)?;
 
@@ -304,12 +310,20 @@ fn compile_mesh_with_parts(
         }
         None
     };
+    // Tier 2: Procedural RGBA8 vertex masks
+    let vert_colors = if cfg.vertex_masks {
+        Some(compute_vertex_masks(&work))
+    } else {
+        None
+    };
+
     // 3. Triangulate LOD0 into TriSoup
     let lod0_corners = build_tri_soup(
         &work,
         &lod0_normals,
         &uv0_faces,
         uv1_faces.as_deref(),
+        vert_colors.as_deref(),
         scale,
     )?;
     let mut lod0_tris = collect_lod0_tris(&lod0_corners);
@@ -331,6 +345,7 @@ fn compile_mesh_with_parts(
         &lod0_corners,
         cfg.compute_tangents,
         cfg.lightmap_res.is_some(),
+        cfg.vertex_masks,
     );
     if lod0_prims.is_empty() {
         return Err("mesh produced zero valid primitives".into());
@@ -413,10 +428,16 @@ fn compile_mesh_with_parts(
         } else {
             None
         };
+        let dec_colors = if cfg.vertex_masks {
+            Some(compute_vertex_masks(&dec))
+        } else {
+            None
+        };
         let dec_corners = build_tri_soup_projected(
             &dec,
             &dec_normals,
             dec_uv1_faces.as_deref(),
+            dec_colors.as_deref(),
             &lod0_tris,
             scale,
             uv0_packed,
@@ -428,6 +449,7 @@ fn compile_mesh_with_parts(
             &dec_corners,
             cfg.compute_tangents,
             cfg.lightmap_res.is_some(),
+            cfg.vertex_masks,
         );
         if dec_prims.is_empty() {
             continue;
@@ -449,6 +471,7 @@ fn compile_mesh_with_parts(
         materials,
         lods,
         colliders,
+        sockets,
         diagnostics: diags,
     })
 }
@@ -1231,6 +1254,7 @@ fn build_tri_soup(
     normals: &[Vec<Vec3>],
     uv0_faces: &[Vec<[f32; 2]>],
     uv1_faces: Option<&[Vec<[f32; 2]>]>,
+    vert_colors: Option<&[[u8; 4]]>,
     scale: f64,
 ) -> Result<Vec<TriCorner>, String> {
     let mut corners = Vec::with_capacity(mesh.faces.len() * 6);
@@ -1269,6 +1293,7 @@ fn build_tri_soup(
                 continue;
             }
             for (ci, pos) in [(c0, p0), (c1, p1), (c2, p2)] {
+                let vi = f.verts[ci];
                 let n = normals
                     .get(fi)
                     .and_then(|ns| ns.get(ci))
@@ -1277,13 +1302,17 @@ fn build_tri_soup(
                 let norm = zup_to_yup_dir(n);
                 let uv0 = uv0_f[ci];
                 let uv1 = uv1_f.map_or([0.0, 0.0], |us| us[ci]);
-
+                let color = vert_colors
+                    .and_then(|cs| cs.get(vi))
+                    .copied()
+                    .unwrap_or([255, 255, 255, 255]);
                 corners.push(TriCorner {
                     mat_id: f.mat_id,
                     pos,
                     norm,
                     uv0,
                     uv1,
+                    color,
                 });
             }
         }
@@ -1640,6 +1669,7 @@ fn build_tri_soup_projected(
     mesh: &PolyMesh,
     normals: &[Vec<Vec3>],
     uv1_faces: Option<&[Vec<[f32; 2]>]>,
+    vert_colors: Option<&[[u8; 4]]>,
     lod0_tris: &[Lod0Tri],
     scale: f64,
     uv0_packed: bool,
@@ -1676,6 +1706,7 @@ fn build_tri_soup_projected(
             let seed_ti = pick_target_seed(centroid, face_n, f.mat_id, lod0_tris);
 
             for (ci, pos) in [(c0, p0), (c1, p1), (c2, p2)] {
+                let vi = f.verts[ci];
                 let n = normals
                     .get(fi)
                     .and_then(|ns| ns.get(ci))
@@ -1688,13 +1719,17 @@ fn build_tri_soup_projected(
                     .and_then(|us| us.get(ci))
                     .copied()
                     .unwrap_or([0.0, 0.0]);
-
+                let color = vert_colors
+                    .and_then(|cs| cs.get(vi))
+                    .copied()
+                    .unwrap_or([255, 255, 255, 255]);
                 corners.push(TriCorner {
                     mat_id: f.mat_id,
                     pos,
                     norm: proj_n,
                     uv0,
                     uv1,
+                    color,
                 });
             }
         }
@@ -1707,6 +1742,7 @@ fn make_dedup_key(
     tan: [f32; 4],
     with_tangents: bool,
     with_uv1: bool,
+    with_colors: bool,
 ) -> VertexDedupKey {
     VertexDedupKey {
         pos: c.pos.map(f32::to_bits),
@@ -1723,6 +1759,7 @@ fn make_dedup_key(
             [0, 0, 0]
         },
         tan_sign: if with_tangents && tan[3] < 0.0 { 0 } else { 1 },
+        color: if with_colors { c.color } else { [0; 4] },
     }
 }
 
@@ -1730,6 +1767,7 @@ fn weld_and_build_primitives(
     corners: &[TriCorner],
     with_tangents: bool,
     with_uv1: bool,
+    with_colors: bool,
 ) -> Vec<CompiledPrimitive> {
     if corners.is_empty() {
         return Vec::new();
@@ -1767,6 +1805,7 @@ fn weld_and_build_primitives(
         };
         let mut uv0 = Vec::new();
         let mut uv1 = if with_uv1 { Some(Vec::new()) } else { None };
+        let mut colors = if with_colors { Some(Vec::new()) } else { None };
         let mut indices = Vec::with_capacity(corner_ids.len());
 
         for tri in corner_ids.chunks_exact(3) {
@@ -1774,9 +1813,9 @@ fn weld_and_build_primitives(
             let t0 = tangents.as_ref().map_or([1.0, 0.0, 0.0, 1.0], |ts| ts[c0]);
             let t1 = tangents.as_ref().map_or([1.0, 0.0, 0.0, 1.0], |ts| ts[c1]);
             let t2 = tangents.as_ref().map_or([1.0, 0.0, 0.0, 1.0], |ts| ts[c2]);
-            let k0 = make_dedup_key(&corners[c0], t0, with_tangents, with_uv1);
-            let k1 = make_dedup_key(&corners[c1], t1, with_tangents, with_uv1);
-            let k2 = make_dedup_key(&corners[c2], t2, with_tangents, with_uv1);
+            let k0 = make_dedup_key(&corners[c0], t0, with_tangents, with_uv1, with_colors);
+            let k1 = make_dedup_key(&corners[c1], t1, with_tangents, with_uv1, with_colors);
+            let k2 = make_dedup_key(&corners[c2], t2, with_tangents, with_uv1, with_colors);
             if k0 == k1 || k1 == k2 || k2 == k0 {
                 continue;
             }
@@ -1796,6 +1835,9 @@ fn weld_and_build_primitives(
                     if let Some(ref mut u1s) = uv1 {
                         u1s.push(c.uv1);
                     }
+                    if let Some(ref mut cs) = colors {
+                        cs.push(c.color);
+                    }
                     idx
                 };
                 indices.push(vidx);
@@ -1812,6 +1854,7 @@ fn weld_and_build_primitives(
             tangents: out_tangents,
             uv0,
             uv1,
+            colors,
             indices,
         });
     }

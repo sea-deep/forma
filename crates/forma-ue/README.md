@@ -27,9 +27,23 @@ The compiler skips reduction for small meshes. Lightmap charts use a four-texel 
 
 GLB retains authored emission, transmission, IOR, and two-sided material flags. USDA supplies emission and IOR through `UsdPreviewSurface` and approximates transmission as `alpha × (1 − transmission)`. The material also stores the authored alpha and transmission as custom attributes. USDA sidedness applies to the entire LOD mesh when any of its material slots requests two-sided rendering.
 
+## Modular assets and MCP
+
+```sh
+target/release/forma-ue export kit.forma --split-parts --out-dir kit --format usda --pivot corner --grid-cm 10
+target/release/forma-ue export arch.forma --out SM_Arch.glb --collision decomp --sockets top --vertex-masks
+target/release/forma-ue --mcp
+```
+
+`--collision decomp` uses a voxel-guided, V-HACD-style plane search with convex hulls built from clipped triangles. `--sockets` accepts comma-separated Forma face tags. Interchange strips the `SOCKET_` prefix on GLB import. USDA sockets are spatial Xform markers for conversion after import. Their local axes match the Z-up kit manifest, with local +Z pointing along the tagged surface normal. `--vertex-masks` writes linear RGBA channels for cavity, edge wear, height, and blend. USD also writes the corresponding named primvars. General-purpose glTF viewers may tint materials because they interpret `COLOR_0` as a base-color multiplier.
+
+The MCP server advertises `ue_profiles`, `ue_export`, and `ue_verify`. Supply exactly one of `code` or `file` to `ue_export`, along with `out`, `usd`, or both. `ue_profiles` returns the available export options and import settings.
+
 ## Tests
 
 ```sh
 cargo test --locked --release -p forma-ue
 cargo clippy --locked -p forma-ue --all-targets -- -D warnings
 ```
+
+With Python's `tiktoken` installed, run `python3 crates/forma-ue/tests/mcp_budget.py target/release/forma-ue` to check the 350-token tool schema budget.

@@ -50,7 +50,7 @@ pub fn prepare_asset(
 ) -> Result<AssetOutputs, String> {
     let (bytes, report, lod) = match extension(path).as_str() {
         "glb" => {
-            let bytes = glb::emit_glb_bytes(asset, 0, true)?;
+            let bytes = glb::emit_glb_bytes(asset, 0, true, true)?;
             let report = verify::verify_glb_with_options(&bytes, options);
             (bytes, report, Some(0))
         }
@@ -85,7 +85,7 @@ pub fn prepare_asset(
             let bytes = if lod.level == 0 {
                 files[0].bytes.clone()
             } else {
-                glb::emit_glb_bytes(asset, lod.level, false)?
+                glb::emit_glb_bytes(asset, lod.level, false, false)?
             };
             if lod.level != 0 {
                 check_report(

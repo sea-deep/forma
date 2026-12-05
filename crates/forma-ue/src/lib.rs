@@ -9,6 +9,7 @@ pub mod compile;
 pub mod glb;
 pub mod hygiene;
 pub mod manifest;
+pub mod mcp;
 mod output;
 pub mod tangent;
 pub mod usda;
@@ -99,7 +100,9 @@ pub struct CollisionConfig {
     pub prefer_ubx_threshold: f64,
     pub max_hull_verts: usize,
     pub concavity_warn: f64,
+    pub decompose: bool,
     pub max_hulls: usize,
+    pub decompose_concavity: f64,
     pub min_thickness_m: f64,
 }
 
@@ -111,6 +114,7 @@ pub enum CollisionMode {
     Box,
     Hull,
     None,
+    Decomp,
 }
 
 impl CollisionMode {
@@ -120,8 +124,9 @@ impl CollisionMode {
             "box" => Ok(Self::Box),
             "hull" => Ok(Self::Hull),
             "none" => Ok(Self::None),
+            "decomp" => Ok(Self::Decomp),
             _ => Err(format!(
-                "unknown collision mode '{s}' (use auto|box|hull|none)"
+                "unknown collision mode '{s}' (use auto|box|hull|none|decomp)"
             )),
         }
     }
@@ -135,7 +140,9 @@ impl Default for CollisionConfig {
             prefer_ubx_threshold: 0.98,
             max_hull_verts: 16,
             concavity_warn: 0.25,
+            decompose: false,
             max_hulls: 32,
+            decompose_concavity: 0.15,
             min_thickness_m: 0.01,
         }
     }
@@ -152,8 +159,10 @@ pub struct UeExportConfig {
     pub merge_scene: bool,
     pub lightmap_res: Option<u32>,
     pub compute_tangents: bool,
+    pub vertex_masks: bool,
     pub collision: CollisionConfig,
     pub lods: Vec<f32>,
+    pub socket_tags: Vec<String>,
     pub uv_mode: UvMode,
     pub uv_units_per_meter: f32,
     pub uv0_angle_deg: f64,
@@ -181,8 +190,10 @@ impl UeExportConfig {
             merge_scene: true,
             lightmap_res,
             compute_tangents: true,
+            vertex_masks: false,
             collision,
             lods,
+            socket_tags: Vec::new(),
             uv_mode: UvMode::Auto,
             uv_units_per_meter: 1.0,
             uv0_angle_deg: 45.0,
@@ -258,6 +269,7 @@ pub struct CompiledAsset {
     pub materials: Vec<CompiledMaterial>,
     pub lods: Vec<CompiledLod>,
     pub colliders: Vec<CompiledCollider>,
+    pub sockets: Vec<CompiledSocket>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -275,6 +287,7 @@ pub struct CompiledPrimitive {
     pub tangents: Option<Vec<[f32; 4]>>,
     pub uv0: Vec<[f32; 2]>,
     pub uv1: Option<Vec<[f32; 2]>>,
+    pub colors: Option<Vec<[u8; 4]>>,
     pub indices: Vec<u32>,
 }
 
@@ -291,6 +304,13 @@ pub struct CompiledCollider {
     pub positions: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
     pub concavity: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledSocket {
+    pub name: String,
+    pub translation: [f32; 3],
+    pub rotation_xyzw: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

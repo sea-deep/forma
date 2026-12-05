@@ -1,8 +1,12 @@
 //! Deterministic f64 3D QuickHull, UBX_ fast-path, Chaos budget enforcement,
+//! and Tier 2 concave decomposition dispatch.
+
+mod decompose;
 
 use crate::hygiene::{aabb_f32, aabb_vec3, canon_f32, triangulate_corners_safe, zup_to_yup_pos};
 pub use crate::CollisionMode;
 use crate::{ColliderKind, CollisionConfig, CompiledCollider, DiagLevel, Diagnostic};
+use decompose::{decompose_components_within_budget, tri_soup_volume_zup, DecompInput};
 use forma_core::math::Vec3;
 use forma_core::mesh::PolyMesh;
 use forma_core::units::Unit;
@@ -1339,8 +1343,18 @@ pub(crate) fn build_capped_quickhull(
     Some((hv, ht, uncapped_vol))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectiveMode {
+    Box,
+    Hull,
+    AutoSingle,
+    AutoDecomp,
+    Decomp,
+}
+
 struct ComponentData {
     comp_order: usize,
+    tris_pts: Vec<[Vec3; 3]>,
     pts_m: Vec<Vec3>,
     comp_faces: Vec<usize>,
     mn: Vec3,
@@ -1400,6 +1414,7 @@ fn collect_components(mesh: &PolyMesh, scale: f64) -> Vec<ComponentData> {
         .enumerate()
         .map(|(comp_order, (_, _, comp_faces))| {
             let mut comp_tris = Vec::new();
+            let mut tris_pts = Vec::new();
             let mut comp_vert_set = BTreeSet::new();
             let mut mn = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
             let mut mx = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -1417,6 +1432,11 @@ fn collect_components(mesh: &PolyMesh, scale: f64) -> Vec<ComponentData> {
                 for corners in triangulate_corners_safe(mesh, fi) {
                     let tri = corners.map(|corner| mesh.faces[fi].verts[corner]);
                     comp_tris.push(tri);
+                    tris_pts.push([
+                        mesh_verts_m[tri[0]],
+                        mesh_verts_m[tri[1]],
+                        mesh_verts_m[tri[2]],
+                    ]);
                 }
             }
             let pts_m: Vec<Vec3> = comp_vert_set.iter().map(|&vi| mesh_verts_m[vi]).collect();
@@ -1425,6 +1445,7 @@ fn collect_components(mesh: &PolyMesh, scale: f64) -> Vec<ComponentData> {
                 ((mx.x - mn.x).max(1e-4)) * ((mx.y - mn.y).max(1e-4)) * ((mx.z - mn.z).max(1e-4));
             ComponentData {
                 comp_order,
+                tris_pts,
                 pts_m,
                 comp_faces,
                 mn,
@@ -1481,7 +1502,185 @@ fn single_hull_for_component(
     ))
 }
 
-/// Build one conservative collider per connected render component.
+/// Partition `mesh` into deterministic connected components and build `UBX_` or `UCX_` colliders
+/// in meters, Y-up RH, strictly honoring `mode`, global `cfg.max_hulls`, and `cfg.max_hull_verts`.
+///
+/// Returns `Err` whenever honoring `max_hulls` or `max_hull_verts` would drop collision coverage.
+pub fn build_colliders_with_mode(
+    mesh: &PolyMesh,
+    asset_name: &str,
+    unit: Unit,
+    cfg: &CollisionConfig,
+    mode: CollisionMode,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<Vec<CompiledCollider>, String> {
+    if !cfg.enabled || mode == CollisionMode::None || mesh.faces.is_empty() || mesh.verts.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+
+    let effective = match mode {
+        CollisionMode::None => return Ok(Vec::new()),
+        CollisionMode::Box => EffectiveMode::Box,
+        CollisionMode::Hull => EffectiveMode::Hull,
+        CollisionMode::Decomp => EffectiveMode::Decomp,
+        CollisionMode::Auto => {
+            if cfg.decompose {
+                EffectiveMode::AutoDecomp
+            } else {
+                EffectiveMode::AutoSingle
+            }
+        }
+    };
+
+    if cfg.max_hulls == 0 {
+        return Err(
+            "collision max_hulls is 0; honoring budget would drop all collision coverage".into(),
+        );
+    }
+    if effective != EffectiveMode::Box && cfg.max_hull_verts < 4 {
+        return Err(format!(
+            "collision max_hull_verts ({}) must be >= 4 for closed 3D convex hulls",
+            cfg.max_hull_verts
+        ));
+    }
+
+    let scale = unit.meters_per_unit();
+    let components = collect_components(mesh, scale);
+    if components.is_empty() {
+        return Ok(Vec::new());
+    }
+    if components.len() > cfg.max_hulls {
+        return Err(format!(
+            "mesh has {} disconnected components exceeding global max_hulls={}; honoring budget would drop collision coverage",
+            components.len(),
+            cfg.max_hulls
+        ));
+    }
+
+    let mut per_comp_results: Vec<Vec<(ColliderKind, HullEntry)>> =
+        vec![Vec::new(); components.len()];
+    let mut decomp_inputs: Vec<DecompInput> = Vec::new();
+
+    for comp in &components {
+        match effective {
+            EffectiveMode::Box => {
+                let (bv, bt) = make_aabb_cuboid_zup(comp.mn, comp.mx, cfg.min_thickness_m);
+                let conc =
+                    ((comp.box_vol - comp.mesh_vol) / comp.box_vol.max(1e-11)).clamp(0.0, 1.0);
+                per_comp_results[comp.comp_order].push((ColliderKind::BoxUbx, (bv, bt, conc)));
+            }
+            EffectiveMode::Hull => {
+                let (hull, _) = single_hull_for_component(comp, mesh, cfg, diags)?;
+                per_comp_results[comp.comp_order].push((ColliderKind::ConvexUcx, hull));
+            }
+            EffectiveMode::AutoSingle | EffectiveMode::AutoDecomp => {
+                if comp.box_vol > 1e-10
+                    && (comp.mesh_vol / comp.box_vol) >= cfg.prefer_ubx_threshold
+                {
+                    let (bv, bt) = make_aabb_cuboid_zup(comp.mn, comp.mx, cfg.min_thickness_m);
+                    let conc = ((comp.box_vol - comp.mesh_vol) / comp.box_vol).clamp(0.0, 1.0);
+                    per_comp_results[comp.comp_order].push((ColliderKind::BoxUbx, (bv, bt, conc)));
+                    continue;
+                }
+                if cfg.max_hull_verts >= 8 {
+                    if let Some((ov, ot, obb_vol)) =
+                        fit_obb_cuboid_zup(&comp.pts_m, mesh, &comp.comp_faces, cfg.min_thickness_m)
+                    {
+                        if obb_vol > 1e-10 && (comp.mesh_vol / obb_vol) >= cfg.prefer_ubx_threshold
+                        {
+                            let conc = ((obb_vol - comp.mesh_vol) / obb_vol).clamp(0.0, 1.0);
+                            per_comp_results[comp.comp_order]
+                                .push((ColliderKind::ConvexUcx, (ov, ot, conc)));
+                            continue;
+                        }
+                    }
+                }
+                let (base_hull, uncapped_hull_vol) =
+                    single_hull_for_component(comp, mesh, cfg, diags)?;
+                if effective == EffectiveMode::AutoDecomp
+                    && comp.tris_pts.len() >= 4
+                    && tri_soup_volume_zup(&comp.tris_pts) > 1e-11
+                {
+                    decomp_inputs.push(DecompInput {
+                        comp_order: comp.comp_order,
+                        tris: comp.tris_pts.clone(),
+                        mesh_vol: comp.mesh_vol,
+                        base_hull,
+                        uncapped_hull_vol,
+                    });
+                } else {
+                    per_comp_results[comp.comp_order].push((ColliderKind::ConvexUcx, base_hull));
+                }
+            }
+            EffectiveMode::Decomp => {
+                let (base_hull, uncapped_hull_vol) =
+                    single_hull_for_component(comp, mesh, cfg, diags)?;
+                if comp.tris_pts.len() >= 4 && tri_soup_volume_zup(&comp.tris_pts) > 1e-11 {
+                    decomp_inputs.push(DecompInput {
+                        comp_order: comp.comp_order,
+                        tris: comp.tris_pts.clone(),
+                        mesh_vol: comp.mesh_vol,
+                        base_hull,
+                        uncapped_hull_vol,
+                    });
+                } else {
+                    per_comp_results[comp.comp_order].push((ColliderKind::ConvexUcx, base_hull));
+                }
+            }
+        }
+    }
+
+    if !decomp_inputs.is_empty() {
+        let fixed_count: usize = per_comp_results.iter().map(|v| v.len()).sum();
+        let remaining_budget = cfg.max_hulls.saturating_sub(fixed_count);
+        let (decomposed, summary) =
+            decompose_components_within_budget(decomp_inputs, cfg, remaining_budget)?;
+        for (comp_order, hull) in decomposed {
+            per_comp_results[comp_order].push((ColliderKind::ConvexUcx, hull));
+        }
+        diags.push(Diagnostic {
+            level: DiagLevel::Info,
+            code: "COLLISION_DECOMP_SUMMARY".into(),
+            message: format!(
+                "{}: {} components -> {} UCX hulls (max_concavity={:.1}%, C_vol={:.4}m)",
+                summary.algorithm,
+                summary.input_components,
+                summary.output_hulls,
+                summary.max_concavity * 100.0,
+                summary.max_vhacd_concavity_m
+            ),
+        });
+    }
+
+    let mut colliders = Vec::new();
+    for comp_hulls in per_comp_results {
+        if comp_hulls.is_empty() {
+            return Err("internal collision error: component ended with zero colliders".into());
+        }
+        for (kind, hull) in comp_hulls {
+            colliders.push(compile_collider(
+                kind,
+                hull,
+                asset_name,
+                colliders.len(),
+                cfg,
+                diags,
+            )?);
+        }
+    }
+    if colliders.len() > cfg.max_hulls {
+        return Err(format!(
+            "collision output {} exceeded global max_hulls={}",
+            colliders.len(),
+            cfg.max_hulls
+        ));
+    }
+    Ok(colliders)
+}
+
+/// Partition `mesh` into deterministic connected components and build `UBX_` or `UCX_` colliders
+/// in meters, Y-up RH, reading `cfg.mode` (and legacy `cfg.enabled` / `cfg.decompose` flags).
 pub fn build_colliders(
     mesh: &PolyMesh,
     asset_name: &str,
@@ -1489,55 +1688,7 @@ pub fn build_colliders(
     cfg: &CollisionConfig,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<Vec<CompiledCollider>, String> {
-    if !cfg.enabled || cfg.mode == CollisionMode::None {
-        return Ok(Vec::new());
-    }
-    if cfg.max_hulls == 0 || cfg.max_hull_verts < 4 {
-        return Err("collision requires max_hulls >= 1 and max_hull_verts >= 4".into());
-    }
-    let components = collect_components(mesh, unit.meters_per_unit());
-    if components.len() > cfg.max_hulls {
-        return Err(format!(
-            "mesh has {} disconnected components exceeding global max_hulls={}; honoring budget would drop collision coverage",
-            components.len(), cfg.max_hulls
-        ));
-    }
-    let mut colliders = Vec::with_capacity(components.len());
-    for comp in &components {
-        let is_box =
-            comp.box_vol > 1e-10 && comp.mesh_vol / comp.box_vol >= cfg.prefer_ubx_threshold;
-        let (kind, (verts, tris, concavity)) =
-            if cfg.mode == CollisionMode::Box || (cfg.mode == CollisionMode::Auto && is_box) {
-                let (verts, tris) = make_aabb_cuboid_zup(comp.mn, comp.mx, cfg.min_thickness_m);
-                let concavity =
-                    ((comp.box_vol - comp.mesh_vol) / comp.box_vol.max(1e-11)).clamp(0.0, 1.0);
-                (ColliderKind::BoxUbx, (verts, tris, concavity))
-            } else {
-                let tight_box = (cfg.mode == CollisionMode::Auto && cfg.max_hull_verts >= 8)
-                    .then(|| {
-                        fit_obb_cuboid_zup(&comp.pts_m, mesh, &comp.comp_faces, cfg.min_thickness_m)
-                    })
-                    .flatten()
-                    .filter(|(_, _, vol)| {
-                        *vol > 1e-10 && comp.mesh_vol / vol >= cfg.prefer_ubx_threshold
-                    });
-                let hull = if let Some((verts, tris, vol)) = tight_box {
-                    (verts, tris, ((vol - comp.mesh_vol) / vol).clamp(0.0, 1.0))
-                } else {
-                    single_hull_for_component(comp, mesh, cfg, diags)?.0
-                };
-                (ColliderKind::ConvexUcx, hull)
-            };
-        colliders.push(compile_collider(
-            kind,
-            (verts, tris, concavity),
-            asset_name,
-            colliders.len(),
-            cfg,
-            diags,
-        )?);
-    }
-    Ok(colliders)
+    build_colliders_with_mode(mesh, asset_name, unit, cfg, cfg.mode, diags)
 }
 
 fn compile_collider(
@@ -1558,7 +1709,10 @@ fn compile_collider(
         diags.push(Diagnostic {
             level: DiagLevel::Warn,
             code: "COLLISION_CONCAVE".into(),
-            message: format!("{cname} concavity is {:.1}%", concavity * 100.0),
+            message: format!(
+                "{cname} concavity is {:.1}% (pass --decompose to split into multiple convex hulls)",
+                concavity * 100.0
+            ),
         });
     }
 

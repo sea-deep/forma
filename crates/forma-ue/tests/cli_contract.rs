@@ -130,3 +130,137 @@ fn error_in_a_later_output_keeps_existing_files_and_returns_json() {
             .starts_with(".forma-ue-")
     }));
 }
+
+#[test]
+fn kit_manifest_uses_the_authored_usd_socket_frames() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("box.forma"), "a=box(2,1,3)").expect("write box fixture");
+    let exported = fixture.run(&[
+        "export",
+        "box.forma",
+        "--out",
+        "box.glb",
+        "--usd",
+        "box.usda",
+        "--manifest",
+        "box.json",
+        "--sockets",
+        "top,front,right",
+        "--strict",
+    ]);
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let json = std::fs::read(fixture.0.join("box.json")).expect("read socket manifest");
+    let kit: Value = serde_json::from_slice(&json).expect("parse socket manifest");
+    let sockets = kit["parts"][0]["sockets"]
+        .as_array()
+        .expect("manifest sockets");
+    let usd = std::fs::read_to_string(fixture.0.join("box.usda")).expect("read USDA sockets");
+    assert_eq!(sockets.len(), 3);
+    for socket in sockets {
+        let name = socket["name"].as_str().expect("socket name");
+        let xform = usd
+            .split_once(&format!("def Xform \"{name}\""))
+            .expect("socket marker")
+            .1;
+        let values = xform
+            .split_once("quatf xformOp:orient = (")
+            .expect("socket quaternion")
+            .1;
+        let xyz_w: Vec<f64> = values
+            .split_once(')')
+            .expect("quaternion closing delimiter")
+            .0
+            .split(',')
+            .map(|v| v.trim().parse().expect("quaternion component"))
+            .collect();
+        let manifest_q: Vec<_> = socket["rotation_xyzw"]
+            .as_array()
+            .expect("manifest quaternion")
+            .iter()
+            .map(|v| v.as_f64().expect("manifest quaternion component"))
+            .collect();
+        assert!(
+            manifest_q
+                .iter()
+                .zip([xyz_w[1], xyz_w[2], xyz_w[3], xyz_w[0]])
+                .all(|(a, b)| (a - b).abs() < 1e-6),
+            "{name}: {manifest_q:?} vs {xyz_w:?}"
+        );
+        let [x, y, z, w]: [f64; 4] = manifest_q.try_into().expect("four quaternion components");
+        let up = [
+            2.0 * (x * z + w * y),
+            2.0 * (y * z - w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ];
+        let expected = if name.ends_with("_top") {
+            [0.0, 0.0, 1.0]
+        } else if name.ends_with("_front") {
+            [0.0, -1.0, 0.0]
+        } else {
+            assert!(name.ends_with("_right"));
+            [1.0, 0.0, 0.0]
+        };
+        assert!(
+            up.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6),
+            "{name}: {up:?}"
+        );
+    }
+}
+
+#[test]
+fn decomposed_torus_and_cut_pipe_survive_both_formats() {
+    let fixture = Fixture::new();
+    for (name, source) in [
+        ("torus", "a=torus(1,0.3)|smooth(angle=45)"),
+        ("pipe", "a=pipe(1,0.6,2)|cut(box(3,0.5,0.5))"),
+    ] {
+        let input = format!("{name}.forma");
+        let glb = format!("{name}.glb");
+        let usd = format!("{name}.usda");
+        std::fs::write(fixture.0.join(&input), source).expect("write collider fixture");
+        let exported = fixture.run(&[
+            "export",
+            &input,
+            "--out",
+            &glb,
+            "--usd",
+            &usd,
+            "--collision",
+            "decomp",
+            "--max-hulls",
+            "8",
+            "--lods",
+            "0.5,0.25",
+            "--uv0",
+            "lscm",
+            "--json",
+        ]);
+        assert!(
+            exported.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&exported.stderr)
+        );
+        for output in [&glb, &usd] {
+            let checked = fixture.run(&[
+                "verify",
+                output,
+                "--profile",
+                "classic",
+                "--strict",
+                "--json",
+            ]);
+            assert!(
+                checked.status.success(),
+                "{output}: {}",
+                String::from_utf8_lossy(&checked.stdout)
+            );
+            let report: Value =
+                serde_json::from_slice(&checked.stdout).expect("parse verification report");
+            assert_eq!(report["colliders"], 8);
+        }
+    }
+}
